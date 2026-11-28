@@ -52,6 +52,48 @@
 
 ---
 
+## 📦 一鍵開箱 (One-shot Bootstrap) — 推薦
+
+Agent 或用家只需要提供 **VM 名稱**，一條命令建立「加固配置 + opencode + Python + Node + edge-tts + free-tts skill」嘅現成 VM：
+
+```bash
+# 1. Clone repo
+git clone https://github.com/nine-ai-2046-1/nine-lima.git && cd nine-lima
+
+# 2. （首次）免 Admin 安裝 Lima — 已裝可跳過
+./scripts/install-lima.sh
+
+# 3. 一鍵開箱：只需要 VM 名稱
+./scripts/create-vm.sh tts-for-agent
+
+# 4. 進入 VM 開工
+export PATH="$HOME/.local/bin:$PATH"
+limactl shell tts-for-agent
+```
+
+### 開箱檔案結構
+
+| 檔案 | 用途 |
+|---|---|
+| `templates/hardened.yaml` | 加固模板：vz 驅動、純 NAT 出站、唯讀 `~/lima-shared` 掛載、SSH 加固、containerd 關閉，並附 system/user provisioning 裝齊 Node.js/npm、Python3/pip、opencode、edge-tts |
+| `scripts/install-lima.sh` | 免 Admin 安裝 Lima 到 `~/.local`（官方 tarball + SHA256SUMS 校驗，按指南 02） |
+| `scripts/create-vm.sh` | 一鍵開箱：安裝模板 → 建立/啟動 VM → 裝 free-tts skill → 自動跑驗證 |
+| `scripts/verify-vm.sh` | 驗證工具鏈、出站網絡、唯讀掛載邊界、network posture |
+
+### create-vm.sh 選項
+
+```text
+./scripts/create-vm.sh <vm-name> [選項]
+  --cpus N           CPU 數
+  --memory SIZE      記憶體（例如 4GiB）
+  --disk SIZE        磁碟 GiB（thin provisioning，實際佔用按需）
+  --skip-tts-skill   唔安裝 free-tts skill
+```
+
+開箱完成時會自動跑 `verify-vm.sh`，全部 PASS 先算成功。
+
+---
+
 ## ⚡ 30 秒極速上手 (Quick Start)
 
 ```bash

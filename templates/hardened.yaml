@@ -1,0 +1,112 @@
+# ==================================================================== #
+# HARDENED Lima template — "預設全封鎖，遇到阻礙先逐樣解鎖"
+# Ready-to-use: Ubuntu + Node.js/npm + Python3/pip + opencode + edge-tts
+#
+# 一鍵開箱（推薦）：只需要提供 VM 名稱
+#   ./scripts/create-vm.sh <vm-name>
+#
+# 或者手動：
+#   cp templates/hardened.yaml ~/.lima/_templates/hardened.yaml
+#   limactl start template:hardened --name=<vm-name> --timeout 30m
+#
+# 本檔案會由 scripts/create-vm.sh 安裝到 ~/.lima/_templates/hardened.yaml
+# ==================================================================== #
+
+minimumLimaVersion: 2.0.0
+
+# 1. 基礎映像：官方 Canonical 雲映像，受官方簽名認證
+base:
+  - template:_images/ubuntu
+
+# 2. 虛擬化驅動：Apple 原生 Virtualization.framework（避開 QEMU 相關 CVE）
+vmType: vz
+
+# 3. 網絡隔離：停用外部網橋 (vmnet / socket_vmnet)，僅用戶模式 NAT 出站
+networks: []
+
+networkOpts:
+  # 解鎖（對應指南 05「逐樣解鎖」場景）：允許 Guest 經 NAT 存取 Mac 主機
+  # 127.0.0.1 上嘅服務，例如本機 Clash 代理 (127.0.0.1:7890)。
+  # 代價：VM 內程式亦可連到 Mac 本地服務。要回復嚴格隔離改返 false 並重啟 VM。
+  hostLoopback: true
+
+# 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀
+mounts:
+  - location: "~/lima-shared"
+    writable: false
+
+# 5. SSH 加固
+ssh:
+  localPort: 0             # 自動挑選隨機端口，僅綁定 127.0.0.1
+  forwardAgent: false      # 嚴禁將 Mac 的 SSH Agent 洩漏入 VM
+  forwardX11: false        # 停用 X11 轉發
+  loadDotSSHPubKeys: false # 嚴禁讀取主機 ~/.ssh 目錄
+
+# 6. 容器引擎精簡：關閉 containerd，縮減攻擊面
+containerd:
+  user: false
+  system: false
+
+# 7. 自動安全更新：開機自動 apt upgrade
+upgradePackages: true
+
+# 8. 自動 Provisioning：開箱即用工具鏈
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      export DEBIAN_FRONTEND=noninteractive
+      # 策略：apt 直連優先（實測直連 archive.ubuntu.com 快而穩）；
+      # host 代理(Clash)對大量套件下載偶爾會返 502，故留作 fallback。
+      ORIG_HTTP_PROXY="${http_proxy:-}"
+      ORIG_HTTPS_PROXY="${https_proxy:-}"
+      ORIG_HTTP_PROXY_UP="${HTTP_PROXY:-}"
+      ORIG_HTTPS_PROXY_UP="${HTTPS_PROXY:-}"
+      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY || true
+      apt-get update -q
+      # 只從 Ubuntu 官方簽名源安裝（不使用 curl|bash 第三方腳本）
+      apt_install() {
+        apt-get install -y -q -o Acquire::Retries=10 \
+          nodejs npm \
+          python3 python3-pip python3-venv \
+          git curl ca-certificates unzip
+      }
+      ok=0
+      for i in 1 2 3; do
+        apt_install && { ok=1; break; }
+        echo "direct apt attempt $i failed, retrying in 10s..."
+        sleep 10
+      done
+      if [ "$ok" != 1 ]; then
+        echo "direct failed, falling back to host proxy"
+        export http_proxy="$ORIG_HTTP_PROXY" https_proxy="$ORIG_HTTPS_PROXY"
+        export HTTP_PROXY="$ORIG_HTTP_PROXY_UP" HTTPS_PROXY="$ORIG_HTTPS_PROXY_UP"
+        for i in 1 2 3; do
+          apt_install && { ok=1; break; }
+          echo "proxy apt attempt $i failed, retrying in 10s..."
+          sleep 10
+        done
+      fi
+      [ "$ok" = 1 ]
+      # 關鍵工具缺一不可（fail fast）
+      command -v node && command -v npm && command -v python3
+
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux
+      # opencode：npm 官方 package，全局裝到 /usr/local/bin（帶重試）
+      for i in 1 2 3; do
+        sudo npm install -g opencode-ai --fetch-retries=5 && break
+        echo "npm attempt $i failed, retrying in 10s..."
+        sleep 10
+      done
+      # edge-tts：獨立 venv + symlink 到 ~/.local/bin（Ubuntu login shell PATH 已包含）
+      python3 -m venv ~/.local/share/venvs/free-tts
+      ~/.local/share/venvs/free-tts/bin/pip install --quiet --retries 5 edge-tts
+      mkdir -p ~/.local/bin
+      ln -sf ~/.local/share/venvs/free-tts/bin/edge-tts ~/.local/bin/edge-tts
+      # 自我驗證（任一失敗即中止，cloud-init 會報 error 方便排查）
+      opencode --version
+      ~/.local/bin/edge-tts --version
