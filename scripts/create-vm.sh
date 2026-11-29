@@ -14,7 +14,7 @@ usage() {
 用法: ./scripts/create-vm.sh <vm-name> [選項]
   <vm-name>            VM 名稱（必填）
   --cpus N             CPU 數
-  --memory SIZE        記憶體，例如 4GiB
+  --memory SIZE        記憶體，例如 4GiB / 2G（會轉做 limactl 要嘅 bytes）
   --disk SIZE          磁碟 GiB（thin provisioning，實際佔用按需）
   --skip-tts-skill     唔安裝 free-tts skill
   --allow-host-loopback  解鎖 guest → Mac 127.0.0.1（預設封鎖；解鎖有風險）
@@ -36,6 +36,27 @@ while [ $# -gt 0 ]; do
     *) echo "❌ 未知選項: $1"; usage ;;
   esac
 done
+
+# limactl --memory 收 bytes，唔收 "4GiB"。接受 GiB/MiB 或純 bytes。
+to_bytes() {
+  local v="$1" num unit
+  case "$v" in
+    *GiB|*G) unit=GiB; num="${v%GiB}"; num="${num%G}" ;;
+    *MiB|*M) unit=MiB; num="${v%MiB}"; num="${num%M}" ;;
+    *) unit=bytes; num="$v" ;;
+  esac
+  case "$num" in ''|*[!0-9]*) return 1 ;; esac
+  case "$unit" in
+    GiB) echo $(( num * 1024 * 1024 * 1024 )) ;;
+    MiB) echo $(( num * 1024 * 1024 )) ;;
+    bytes) echo "$num" ;;
+  esac
+}
+if [ -n "$MEMORY" ]; then
+  if ! MEMORY_BYTES="$(to_bytes "$MEMORY")"; then
+    echo "❌ --memory 格式唔啱：$MEMORY（用 4GiB / 2G / 4294967296）"; exit 1
+  fi
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -96,7 +117,7 @@ else
   echo "==> 建立加固 VM: $VM_NAME"
   CMD=(limactl start "template:hardened" "--name=$VM_NAME" --yes --timeout 30m)
   [ -n "$CPUS" ]   && CMD+=(--cpus "$CPUS")
-  [ -n "$MEMORY" ] && CMD+=(--memory "$MEMORY")
+  [ -n "$MEMORY" ] && CMD+=(--memory "$MEMORY_BYTES")
   [ -n "$DISK" ]   && CMD+=(--disk "$DISK")
   "${CMD[@]}"
 fi
