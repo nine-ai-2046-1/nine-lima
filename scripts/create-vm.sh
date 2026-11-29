@@ -104,23 +104,21 @@ fi
 echo "✅ 模板已安裝: $TEMPLATE_DST"
 limactl template validate "$TEMPLATE_DST"
 
-# 2b) host loopback proxy 陷阱（E2E 實測踩過）:
-#     Mac 上裝咗 Clash／Surge 之類，環境變數係 http_proxy=http://127.0.0.1:7890。
-#     Lima 見到 hostLoopback: false 會自動改寫成 http://192.168.x.x:7890 帶入 guest，
-#     但 guest 根本連唔到（Connection refused）→ apt／npm／pip 全部 timeout。
-#     hardened 預設唔開放 host loopback，所以啟動 limactl 時清走呢啲 proxy 變數，等 guest 直連。
+# 2b) host proxy 陷阱（E2E 實測踩過）:
+#     Mac 用 Clash／Surge 時，proxy 通常綁 127.0.0.1，經系統／環境帶入 Lima 後
+#     會被改寫成 guest 摸唔到嘅 192.168.x.x:<port>（Connection refused），
+#     令 apt／npm／pip 全部 timeout。
+#     模板已設 propagateProxyEnv: false —— 加固預設唔把 host proxy 帶入 guest，guest 直連。
 LOOPBACK_PROXY=""
 for _v in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy; do
-  _val="${!_v:-}"
+  _val="$(printenv "$_v" 2>/dev/null || true)"
   case "$_val" in
     *127.0.0.1*|*localhost*) LOOPBACK_PROXY="${LOOPBACK_PROXY}${_v}=${_val} " ;;
   esac
 done
-NO_PROXY_ENV=(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy)
 if [ -n "$LOOPBACK_PROXY" ]; then
-  echo "⚠️  偵測到 host 用 loopback proxy: $LOOPBACK_PROXY"
-  echo "    Lima 會改寫成 guest 摸唔到嘅 192.168.x.x:<port>，所以今次啟動唔會傳 proxy 入 guest（直連）。"
-  echo "    如果 guest 真係要經 proxy 上網：開 --allow-host-loopback，並確保 proxy 監聽 LAN（而唔止 127.0.0.1）。"
+  echo "ℹ️  偵測到 host loopback proxy: $LOOPBACK_PROXY"
+  echo "    模板 propagateProxyEnv: false，guest 唔會收到呢啲 proxy（直連上網）。"
 fi
 
 # 3) 建立 / 啟動 VM
@@ -131,10 +129,10 @@ else
 fi
 if printf '%s\n' "$EXISTS" | grep -qx "$VM_NAME"; then
   echo "ℹ️  VM 已存在，只會啟動: $VM_NAME"
-  "${NO_PROXY_ENV[@]}" limactl start "$VM_NAME" --timeout 30m
+  limactl start "$VM_NAME" --timeout 30m
 else
   echo "==> 建立加固 VM: $VM_NAME"
-  CMD=("${NO_PROXY_ENV[@]}" limactl start "template:hardened" "--name=$VM_NAME" --yes --timeout 30m)
+  CMD=(limactl start "template:hardened" "--name=$VM_NAME" --yes --timeout 30m)
   [ -n "$CPUS" ]   && CMD+=(--cpus "$CPUS")
   [ -n "$MEMORY" ] && CMD+=(--memory "$MEMORY_GIB")
   [ -n "$DISK" ]   && CMD+=(--disk "$DISK")

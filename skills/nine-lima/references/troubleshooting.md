@@ -18,7 +18,7 @@
 | `V5-host-loopback` WARN | — | 確認係 U3 明批；否則重建返 false |
 | `V9-template-provenance` FAIL | `~/.lima/<vm>/.nine-lima-meta` | 模板事後被改；重建 |
 | `opencode` 裝唔到 | `T6-opencode` | npm registry 出站問題；重試上限 3 次，之後報錯 |
-| `opencode`／pip 卡死，log 見 `192.168.x.x:7890` `Connection refused` | `N1-outbound-https` | host 有 loopback proxy（Clash 等）被 Lima 改寫帶入 guest。`create-vm.sh` 已會清 proxy 變數直連；如仍要 proxy，用 `--allow-host-loopback` 並開 proxy 監聽 LAN |
+| `opencode`／pip 卡死，log 見 `192.168.x.x:7890` `Connection refused` | `N1-outbound-https` | host 有 loopback proxy（Clash 等）被 Lima 改寫帶入 guest。模板已設 `propagateProxyEnv: false`（host proxy 唔入 guest，直連）；真係要 proxy 就喺 guest 內部自己設 |
 | `free-tts` SHA 不符 | `A1-free-tts-skill` | 上游改咗內容；停手，更新 pin 要另開 PR |
 | VM 開機好慢／apt upgrade 卡 | — | `upgradePackages: true` 係設計；等，或 `tail serial.log` |
 | 想改 VM 設定（RAM/CPU） | — | 唔可以 `limactl edit`；先 `limactl delete`（人批准）再 `create-vm.sh` 加 flag |

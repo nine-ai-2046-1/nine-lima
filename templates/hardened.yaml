@@ -34,6 +34,12 @@ networkOpts:
   # 解鎖後 verify-vm.sh 會以 WARN 標示，唔會當成 PASS。
   hostLoopback: false
 
+# 唔好把 Mac 嘅 proxy 設定帶入 guest（propagateProxyEnv 預設 true）。
+# Mac 用 Clash／Surge 時 proxy 通常綁 127.0.0.1，Lima 會改寫成 guest 摸唔到嘅
+# 192.168.x.x:<port>，令 apt／npm／pip 全部 timeout（E2E 實測）。
+# 加固預設：guest 直連；真係要 proxy 就喺 guest 內部自己設。
+propagateProxyEnv: false
+
 # 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀
 mounts:
   - location: "~/lima-shared"

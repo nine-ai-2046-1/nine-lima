@@ -74,17 +74,17 @@ The guest path for the share is built from the Mac username. Scripts discover it
 `--allow-host-loopback` flips only the host-loopback property. It is recorded in the provenance
 marker as `mode=optin` and verification downgrades that line to WARN.
 
-### Host loopback proxies (Clash, Surge, …)
+### Host proxies (Clash, Surge, …)
 
-If the Mac environment exports a loopback proxy such as `http_proxy=http://127.0.0.1:7890`,
-Lima rewrites it to `http://192.168.x.x:7890` and passes it into the guest. With the default
+If the Mac exports a loopback proxy such as `http_proxy=http://127.0.0.1:7890`, Lima by default
+propagates it into the guest, rewritten to `http://192.168.x.x:7890`. With the default
 `hostLoopback: false` the guest cannot reach that address, so apt, npm and pip all time out
 (observed during E2E).
 
-`create-vm.sh` detects this and strips the proxy variables when starting the VM (the guest then
-connects directly), printing a warning. If you genuinely need proxied egress inside the guest:
-add `--allow-host-loopback` and make the proxy listen on the LAN (e.g. Clash "Allow LAN" on
-`0.0.0.0:7890`) rather than only on `127.0.0.1`.
+The hardened template sets `propagateProxyEnv: false`: **host proxies never enter the guest**,
+which connects out directly. `create-vm.sh` prints an ℹ️ note when it detects a loopback proxy.
+If the guest genuinely needs a proxy, configure it inside the guest (apt config, `npm config set
+proxy`, …) rather than relying on host-side leakage.
 
 ## Resource sizing
 
