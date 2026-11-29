@@ -72,9 +72,7 @@ provision:
       # 令之後嘅 session 都用得到。
       NINE_PROXY='__NINE_LIMA_PROXY__'
       if [ -n "$NINE_PROXY" ]; then
-        export http_proxy="$NINE_PROXY" https_proxy="$NINE_PROXY"
-        export HTTP_PROXY="$NINE_PROXY" HTTPS_PROXY="$NINE_PROXY"
-        echo "provisioning 經 host proxy: $NINE_PROXY"
+        echo "provisioning 會為 npm/pip 用 host proxy: $NINE_PROXY"
         if ! grep -qs 'NINE_LIMA_PROXYMARK' /etc/environment; then
           {
             echo "http_proxy=$NINE_PROXY"; echo "https_proxy=$NINE_PROXY"
@@ -82,9 +80,9 @@ provision:
             echo "# NINE_LIMA_PROXYMARK"
           } >> /etc/environment
         fi
-      else
-        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy || true
       fi
+      # apt 一律直連：Ubuntu 鏡像行 HTTP，實測直連快而穩；經 proxy 反而慢 10 倍以上。
+      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy || true
       apt-get update -q
       # 只從 Ubuntu 官方簽名源安裝（不使用 curl|bash 第三方腳本）
       apt_install() {
@@ -96,9 +94,19 @@ provision:
       ok=0
       for i in 1 2 3; do
         apt_install && { ok=1; break; }
-        echo "apt attempt $i failed, retrying in 10s..."
+        echo "direct apt attempt $i failed, retrying in 10s..."
         sleep 10
       done
+      if [ "$ok" != 1 ] && [ -n "$NINE_PROXY" ]; then
+        echo "direct apt failed, retrying via host proxy"
+        export http_proxy="$NINE_PROXY" https_proxy="$NINE_PROXY"
+        export HTTP_PROXY="$NINE_PROXY" HTTPS_PROXY="$NINE_PROXY"
+        for i in 1 2 3; do
+          apt_install && { ok=1; break; }
+          echo "proxy apt attempt $i failed, retrying in 10s..."
+          sleep 10
+        done
+      fi
       [ "$ok" = 1 ]
       # 關鍵工具缺一不可（fail fast）
       command -v node && command -v npm && command -v python3
