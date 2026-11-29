@@ -135,6 +135,10 @@ if [ -f "$SKILL_SRC" ]; then
   put "$SKILL_SRC" "$HOME/.cursor/skills/lima-cli/SKILL.md"
   put "$SKILL_SRC" "$HOME/.agents/skills/lima-cli/SKILL.md"
   put "$SKILL_SRC" "$HOME/.claude/skills/lima-cli/SKILL.md"
+  # OpenCode command（令 /lima-cli 出現喺 web/TUI 嘅 / 選單）
+  if [ -f "$SRC_ROOT/agents/lima-cli/opencode-command.md" ]; then
+    put "$SRC_ROOT/agents/lima-cli/opencode-command.md" "$HOME/.config/opencode/command/lima-cli.md"
+  fi
   # Copilot in VSCode：prompt file（filename = slash 名 /lima-cli）
   put_gen "$HOME/Library/Application Support/Code/User/prompts/lima-cli.prompt.md" gen_copilot_prompt
   if [ -d "$HOME/Library/Application Support/Code - Insiders" ]; then
