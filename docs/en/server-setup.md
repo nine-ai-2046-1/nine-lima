@@ -85,6 +85,7 @@ The hardened template sets `propagateProxyEnv: false`: **host proxies never ente
 which connects out directly. `create-vm.sh` prints an ℹ️ note when it detects a loopback proxy.
 If the guest genuinely needs a proxy, configure it inside the guest (apt config, `npm config set
 proxy`, …) rather than relying on host-side leakage.
+`--allow-host-loopback` also re-enables `propagateProxyEnv: true`, so the guest can reach the host proxy through the gateway.
 
 ## Resource sizing
 

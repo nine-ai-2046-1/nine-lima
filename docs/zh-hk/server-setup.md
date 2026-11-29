@@ -81,6 +81,7 @@ guest 內嘅共享路徑由 Mac 用戶名砌成。腳本用 `ls -d /Users/*/lima
 加固模板已設 `propagateProxyEnv: false`：**host proxy 一律唔入 guest**，guest 直接出網。
 `create-vm.sh` 偵測到 loopback proxy 會印 ℹ️ 提示。若 guest 真係要經 proxy，
 喺 guest 內部自己設（`/etc/apt/apt.conf.d/`、`npm config set proxy` 等），唔好靠 host 滲透。
+`--allow-host-loopback` 模式亦會開返 `propagateProxyEnv: true`，等 guest 經 gateway 用到 host proxy。
 
 ## 資源規劃
 

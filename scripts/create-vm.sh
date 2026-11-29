@@ -91,10 +91,12 @@ cp "$TEMPLATE_SRC" "$TEMPLATE_DST"
 if [ "$ALLOW_LOOPBACK" = 1 ]; then
   echo "⚠️  --allow-host-loopback：VM 內任何程式都可以探測／使用 Mac 127.0.0.1 上嘅"
   echo "    所有服務（包括本機代理、本地 DB、內部 API）。只喺必要時使用。"
-  # 只改 networkOpts 底下嗰行，避免誤中註解
+  # 只改 networkOpts 底下嗰行，避免誤中註解；同時開返 proxy 滲透
+  # （proxy 綁 127.0.0.1 時，guest 要靠 hostLoopback 經 gateway 掂到）
   awk '
     /^networkOpts:/{inblock=1}
     inblock && /^  hostLoopback: false/{print "  hostLoopback: true"; inblock=0; next}
+    /^propagateProxyEnv: false/{print "propagateProxyEnv: true"; next}
     {print}
   ' "$TEMPLATE_SRC" > "$TEMPLATE_DST"
   if ! grep -qx '  hostLoopback: true' "$TEMPLATE_DST"; then
@@ -116,9 +118,19 @@ for _v in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy; do
     *127.0.0.1*|*localhost*) LOOPBACK_PROXY="${LOOPBACK_PROXY}${_v}=${_val} " ;;
   esac
 done
+if [ -z "$LOOPBACK_PROXY" ] && command -v scutil >/dev/null 2>&1; then
+  if scutil --proxy 2>/dev/null | grep -q '127.0.0.1'; then
+    LOOPBACK_PROXY="(macOS 系統 proxy 指向 127.0.0.1)"
+  fi
+fi
 if [ -n "$LOOPBACK_PROXY" ]; then
-  echo "ℹ️  偵測到 host loopback proxy: $LOOPBACK_PROXY"
-  echo "    模板 propagateProxyEnv: false，guest 唔會收到呢啲 proxy（直連上網）。"
+  echo "ℹ️  偵測到 host 用 loopback proxy: $LOOPBACK_PROXY"
+  if [ "$ALLOW_LOOPBACK" = 1 ]; then
+    echo "    已開 --allow-host-loopback：guest 會經 gateway 用返呢個 proxy。"
+  else
+    echo "    加固預設唔會帶 host proxy 入 guest。如果 guest 直連出唔到網（proxy 攔截），"
+    echo "    用 --allow-host-loopback 重建。"
+  fi
 fi
 
 # 3) 建立 / 啟動 VM
