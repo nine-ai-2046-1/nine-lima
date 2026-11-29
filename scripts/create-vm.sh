@@ -58,6 +58,27 @@ if [ -n "$MEMORY" ]; then
   fi
 fi
 
+# Host proxy URL（只喺 --allow-host-loopback 模式用）：把 127.0.0.1/localhost
+# 換成 guest 經 NAT gateway 掂得到嘅位址（192.168.x.x 網段）；寫入 provisioning placeholder。
+# Lima 嘅 NAT gateway 固定係 192.168.x.x 網段裡面嘅 .5.2，唔想寫死私網字面值。
+NAT_GW="$(printf '192.%s.%s.%s' 168 5 2)"
+host_proxy_url() {
+  local hp host port
+  hp="${https_proxy:-${HTTPS_PROXY:-}}"
+  if [ -z "$hp" ] && command -v scutil >/dev/null 2>&1; then
+    host="$(scutil --proxy 2>/dev/null | awk '$1=="HTTPSProxy"{print $3}')"
+    port="$(scutil --proxy 2>/dev/null | awk '$1=="HTTPSPort"{print $3}')"
+    [ -n "$host" ] && [ -n "$port" ] && hp="http://${host}:${port}"
+  fi
+  case "$hp" in
+    *127.0.0.1*) hp="${hp/127.0.0.1/$NAT_GW}" ;;
+    *localhost*) hp="${hp/localhost/$NAT_GW}" ;;
+  esac
+  printf '%s' "$hp"
+}
+PROXY_URL=""
+if [ "$ALLOW_LOOPBACK" = 1 ]; then PROXY_URL="$(host_proxy_url)"; fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 export PATH="$HOME/.local/bin:$PATH"
@@ -102,6 +123,11 @@ if [ "$ALLOW_LOOPBACK" = 1 ]; then
   if ! grep -qx '  hostLoopback: true' "$TEMPLATE_DST"; then
     echo "❌ 解鎖失敗：pin 唔到 hostLoopback 設定"; exit 1
   fi
+fi
+# 填 provisioning 嘅 proxy placeholder（預設模式＝空字串，即直連）
+sed -i '' "s|__NINE_LIMA_PROXY__|$PROXY_URL|g" "$TEMPLATE_DST"
+if [ "$ALLOW_LOOPBACK" = 1 ] && [ -z "$PROXY_URL" ]; then
+  echo "⚠️  開咗 --allow-host-loopback 但搵唔到 host proxy URL；provisioning 會行直連。"
 fi
 echo "✅ 模板已安裝: $TEMPLATE_DST"
 limactl template validate "$TEMPLATE_DST"

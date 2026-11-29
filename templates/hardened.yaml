@@ -67,14 +67,24 @@ provision:
       #!/bin/bash
       set -eux
       export DEBIAN_FRONTEND=noninteractive
-      # 策略：apt 直連優先（實測直連 archive.ubuntu.com 快而穩）。
-      # 只有喺 create-vm.sh --allow-host-loopback 解鎖、並且 guest 有 proxy 環境變數
-      # 嘅情況下，先會行 host proxy fallback。
-      ORIG_HTTP_PROXY="${http_proxy:-}"
-      ORIG_HTTPS_PROXY="${https_proxy:-}"
-      ORIG_HTTP_PROXY_UP="${HTTP_PROXY:-}"
-      ORIG_HTTPS_PROXY_UP="${HTTPS_PROXY:-}"
-      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY || true
+      # Host proxy：加固預設留空（直連）。create-vm.sh --allow-host-loopback 會把
+      # 下面 placeholder 換成 guest 經 gateway 掂得到嘅 proxy URL，並寫入 /etc/environment，
+      # 令之後嘅 session 都用得到。
+      NINE_PROXY='__NINE_LIMA_PROXY__'
+      if [ -n "$NINE_PROXY" ]; then
+        export http_proxy="$NINE_PROXY" https_proxy="$NINE_PROXY"
+        export HTTP_PROXY="$NINE_PROXY" HTTPS_PROXY="$NINE_PROXY"
+        echo "provisioning 經 host proxy: $NINE_PROXY"
+        if ! grep -qs 'NINE_LIMA_PROXYMARK' /etc/environment; then
+          {
+            echo "http_proxy=$NINE_PROXY"; echo "https_proxy=$NINE_PROXY"
+            echo "HTTP_PROXY=$NINE_PROXY"; echo "HTTPS_PROXY=$NINE_PROXY"
+            echo "# NINE_LIMA_PROXYMARK"
+          } >> /etc/environment
+        fi
+      else
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy || true
+      fi
       apt-get update -q
       # 只從 Ubuntu 官方簽名源安裝（不使用 curl|bash 第三方腳本）
       apt_install() {
@@ -86,19 +96,9 @@ provision:
       ok=0
       for i in 1 2 3; do
         apt_install && { ok=1; break; }
-        echo "direct apt attempt $i failed, retrying in 10s..."
+        echo "apt attempt $i failed, retrying in 10s..."
         sleep 10
       done
-      if [ "$ok" != 1 ] && [ -n "$ORIG_HTTPS_PROXY" ]; then
-        echo "direct failed, falling back to host proxy"
-        export http_proxy="$ORIG_HTTP_PROXY" https_proxy="$ORIG_HTTPS_PROXY"
-        export HTTP_PROXY="$ORIG_HTTP_PROXY_UP" HTTPS_PROXY="$ORIG_HTTPS_PROXY_UP"
-        for i in 1 2 3; do
-          apt_install && { ok=1; break; }
-          echo "proxy apt attempt $i failed, retrying in 10s..."
-          sleep 10
-        done
-      fi
       [ "$ok" = 1 ]
       # 關鍵工具缺一不可（fail fast）
       command -v node && command -v npm && command -v python3
@@ -107,30 +107,25 @@ provision:
     script: |
       #!/bin/bash
       set -eux
-      # host loopback proxy 被 Lima 改寫成 192.168.x.x:<port> 時 guest 連唔到，
-      # 所以先清走 proxy 直連；真係失敗先用返 host 帶落嚟嘅 proxy 再試。
-      ORIG_HTTP_PROXY="${http_proxy:-}"; ORIG_HTTPS_PROXY="${https_proxy:-}"
-      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy || true
+      # 同 system 段一致：placeholder 由 create-vm.sh 填（預設空＝直連）
+      NINE_PROXY='__NINE_LIMA_PROXY__'
+      if [ -n "$NINE_PROXY" ]; then
+        export http_proxy="$NINE_PROXY" https_proxy="$NINE_PROXY"
+        export HTTP_PROXY="$NINE_PROXY" HTTPS_PROXY="$NINE_PROXY"
+        echo "user provisioning 經 host proxy: $NINE_PROXY"
+      else
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy || true
+      fi
       npm_install() {
         sudo npm install -g opencode-ai --fetch-retries=5
       }
       ok=0
       for i in 1 2 3; do
         npm_install && { ok=1; break; }
-        echo "direct npm attempt $i failed, retrying in 10s..."
+        echo "npm attempt $i failed, retrying in 10s..."
         sleep 10
       done
-      if [ "$ok" != 1 ] && [ -n "$ORIG_HTTPS_PROXY" ]; then
-        echo "direct npm failed, retrying via host proxy"
-        export http_proxy="$ORIG_HTTP_PROXY" https_proxy="$ORIG_HTTPS_PROXY"
-        for i in 1 2 3; do
-          npm_install && { ok=1; break; }
-          echo "proxy npm attempt $i failed, retrying in 10s..."
-          sleep 10
-        done
-      fi
       [ "$ok" = 1 ]
-      # edge-tts：獨立 venv + symlink 到 ~/.local/bin（Ubuntu login shell PATH 已包含）
       python3 -m venv ~/.local/share/venvs/free-tts
       pip_install() {
         ~/.local/share/venvs/free-tts/bin/pip install --quiet --retries 5 edge-tts
@@ -138,18 +133,9 @@ provision:
       ok=0
       for i in 1 2 3; do
         pip_install && { ok=1; break; }
-        echo "direct pip attempt $i failed, retrying in 10s..."
+        echo "pip attempt $i failed, retrying in 10s..."
         sleep 10
       done
-      if [ "$ok" != 1 ] && [ -n "$ORIG_HTTPS_PROXY" ]; then
-        echo "direct pip failed, retrying via host proxy"
-        export http_proxy="$ORIG_HTTP_PROXY" https_proxy="$ORIG_HTTPS_PROXY"
-        for i in 1 2 3; do
-          pip_install && { ok=1; break; }
-          echo "proxy pip attempt $i failed, retrying in 10s..."
-          sleep 10
-        done
-      fi
       [ "$ok" = 1 ]
       mkdir -p ~/.local/bin
       ln -sf ~/.local/share/venvs/free-tts/bin/edge-tts ~/.local/bin/edge-tts
