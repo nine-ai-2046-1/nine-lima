@@ -1,0 +1,37 @@
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: static self-verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y shellcheck
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Run static guards
+        run: ./tests/self-verify.sh
+
+      - name: Upload scan output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: self-verify-output
+          path: |
+            /tmp/sc.out
+            /tmp/scan.out
+            /tmp/links.out
+          if-no-files-found: ignore

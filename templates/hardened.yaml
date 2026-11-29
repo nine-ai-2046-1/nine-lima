@@ -10,9 +10,10 @@
 #   limactl start template:hardened --name=<vm-name> --timeout 30m
 #
 # 本檔案會由 scripts/create-vm.sh 安裝到 ~/.lima/_templates/hardened.yaml
+# ⚠️ 呢個檔案係唯一 source of truth：唔好喺 skill／docs 另外抄一份。
 # ==================================================================== #
 
-minimumLimaVersion: 2.0.0
+minimumLimaVersion: 2.3.0
 
 # 1. 基礎映像：官方 Canonical 雲映像，受官方簽名認證
 base:
@@ -25,10 +26,13 @@ vmType: vz
 networks: []
 
 networkOpts:
-  # 解鎖（對應指南 05「逐樣解鎖」場景）：允許 Guest 經 NAT 存取 Mac 主機
-  # 127.0.0.1 上嘅服務，例如本機 Clash 代理 (127.0.0.1:7890)。
-  # 代價：VM 內程式亦可連到 Mac 本地服務。要回復嚴格隔離改返 false 並重啟 VM。
-  hostLoopback: true
+  # 預設封鎖：Guest 唔可以經 NAT 掂到 Mac 嘅 127.0.0.1（Clash 代理、本地 DB、
+  # 內部 API 全部隱形）。
+  # 要解鎖（例如必須經本機代理上網）：
+  #   ./scripts/create-vm.sh <vm-name> --allow-host-loopback
+  # 代價：VM 內任何程式都可以探測／使用 Mac 上所有 loopback 服務。
+  # 解鎖後 verify-vm.sh 會以 WARN 標示，唔會當成 PASS。
+  hostLoopback: false
 
 # 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀
 mounts:
@@ -57,8 +61,9 @@ provision:
       #!/bin/bash
       set -eux
       export DEBIAN_FRONTEND=noninteractive
-      # 策略：apt 直連優先（實測直連 archive.ubuntu.com 快而穩）；
-      # host 代理(Clash)對大量套件下載偶爾會返 502，故留作 fallback。
+      # 策略：apt 直連優先（實測直連 archive.ubuntu.com 快而穩）。
+      # 只有喺 create-vm.sh --allow-host-loopback 解鎖、並且 guest 有 proxy 環境變數
+      # 嘅情況下，先會行 host proxy fallback。
       ORIG_HTTP_PROXY="${http_proxy:-}"
       ORIG_HTTPS_PROXY="${https_proxy:-}"
       ORIG_HTTP_PROXY_UP="${HTTP_PROXY:-}"
@@ -78,7 +83,7 @@ provision:
         echo "direct apt attempt $i failed, retrying in 10s..."
         sleep 10
       done
-      if [ "$ok" != 1 ]; then
+      if [ "$ok" != 1 ] && [ -n "$ORIG_HTTPS_PROXY" ]; then
         echo "direct failed, falling back to host proxy"
         export http_proxy="$ORIG_HTTP_PROXY" https_proxy="$ORIG_HTTPS_PROXY"
         export HTTP_PROXY="$ORIG_HTTP_PROXY_UP" HTTPS_PROXY="$ORIG_HTTPS_PROXY_UP"
