@@ -1,0 +1,45 @@
+---
+name: lima-cli
+description: Use when the user wants to create, set up, verify or troubleshoot a hardened Lima VM — triggers like "create a VM", "hardened lima", "lima vm", "start a vm for opencode/python/node", "verify the vm", "開 VM", "建 VM", "開箱 VM", "lima-cli". One-shot bootstrap wrapping: lima-cli setup | create-vm | verify-vm.
+---
+
+# lima-cli — 加固 Lima VM 一鍵開箱
+
+## 幾時用
+
+- 用家話要開 / 建 / 建立 VM、hardened lima、要一部俾 opencode / Python / Node 用嘅沙盒 VM
+- 要檢查現有 VM 狀態、工具鏈、網絡或安全邊界
+- 新機器第一次用（未裝 Lima、template 或 skills）→ 叫用家跑 `lima-cli setup`
+
+## 指令
+
+**全部喺用家當時所在目錄執行 — 唔好 cd 入 CLI 安裝目錄（~/.local）。**
+
+| 指令 | 用途 |
+|---|---|
+| `lima-cli setup` | 一次性：裝 Lima（免 Admin + SHA256 校驗）+ 部署 CLI / 模板 / guides / skills |
+| `lima-cli create-vm [name] [flags]` | 建加固 VM（建完自動跑 14 項驗證） |
+| `lima-cli verify-vm [name]` | 14 項驗證：工具鏈、出站網絡、唯讀掛載、network posture |
+| `lima-cli create-vm --dry-run` | 預覽會建咩（唔真係建） |
+
+- **VM 名預設 = 當前資料夾名**（lowercase + sanitize）。例：喺 `~/projects/my-app` 打 `lima-cli create-vm` → VM 名 `my-app`
+- create-vm flags：`--cpus N`、`--memory SIZE`、`--disk SIZE`、`--skip-tts-skill`
+
+## 標準工作流
+
+1. 唔確定裝好未 / 新機器 → `lima-cli setup`
+2. 由用家 project 目錄跑 `lima-cli create-vm [名]`（首次約 7 分鐘）
+3. 完成會自動跑 verify — **全 PASS 先好告知用家成功**；有 FAIL 就按輸出排查
+4. 之後用家入 VM：`export PATH="$HOME/.local/bin:$PATH" && limactl shell <名>`
+
+## 安全原則（nine-lima 指南）
+
+- 預設全封鎖：`vmType: vz`、純 NAT 出站、唯讀 `~/lima-shared` 掛載、SSH 加固、containerd 全關
+- 現行模板 `hostLoopback: true` = 已解鎖狀態（俾 guest 用 host 代理）；要收緊改返 `false` 重啟 VM（指南 05）
+- **唔好擅自**加 writable mount、開 port forward、改 network 設定；有需要按指南 05「逐樣解鎖」
+
+## Troubleshooting
+
+- VM 狀態：`limactl list`；停止/啟動/刪除：`limactl stop|start|delete <名>`
+- Guest 內：`cloud-init status`、`sudo tail -50 /var/log/cloud-init-output.log`
+- 指南全套：`~/lima-shared/nine-lima/guides/`（Mac 同 VM 入面都見到，唯讀），由 `toc.md` 開始

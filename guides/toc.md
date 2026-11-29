@@ -94,6 +94,36 @@ limactl shell tts-for-agent
 
 ---
 
+## 🤖 lima-cli + Coding Agent 集成
+
+部署一次，之後任何 folder 直接用（VM 名預設 = 當前資料夾名）：
+
+```bash
+./bin/lima-cli setup        # 一次性：裝 Lima + 部署 CLI/模板/guides/skills
+lima-cli create-vm          # 喺 project 目錄：建加固 VM（名 = folder 名）
+lima-cli verify-vm          # 14 項驗證
+```
+
+### Agent Skill（`/lima-cli` 觸發）
+
+`agents/lima-cli/SKILL.md` 係 master copy，`build-and-deploy.sh` 會安裝到：
+
+| Agent | 觸發方式 |
+|---|---|
+| OpenCode | `/lima-cli` slash + 自動 description 觸發 |
+| Cursor | `/lima-cli`（`~/.cursor/skills/`） |
+| Copilot (VSCode) | `/lima-cli`（User prompt file） |
+| Claude Code / Codex | `~/.claude/skills/`、`~/.agents/skills/` 自動偵測 |
+
+### 部署最新版本
+
+```bash
+./scripts/build-and-deploy.sh          # 部署最新 scripts/template/guides/skills
+./scripts/build-and-deploy.sh --check  # dry-run
+```
+
+---
+
 ## ⚡ 30 秒極速上手 (Quick Start)
 
 ```bash

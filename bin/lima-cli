@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# ====================================================================
+# lima-cli — 加固 Lima VM 一鍵開箱 CLI（nine-lima）
+# 用法: lima-cli setup | create-vm [name] | verify-vm [name] | version | help
+#
+# 路徑規則：CLI 自己解析 assets（templates/scripts）位置，
+#           但一切預設值/工作目錄以「用家當時 CWD」為準，永不 cd 入安裝目錄。
+# ====================================================================
+set -euo pipefail
+
+VERSION="1.0.0"
+
+# --- 解析自己嘅真實位置（跟 symlink） ---
+self="${BASH_SOURCE[0]}"
+while [ -L "$self" ]; do
+  target="$(readlink "$self")"
+  case "$target" in
+    /*) self="$target" ;;
+    *)  self="$(dirname "$self")/$target" ;;
+  esac
+done
+self_dir="$(cd "$(dirname "$self")" && pwd -P)"
+
+# --- 找 assets home：env override > 部署位置 > repo 位置 ---
+if [ -n "${LIMA_CLI_HOME:-}" ]; then
+  CLI_HOME="$LIMA_CLI_HOME"
+elif [ -d "$self_dir/../share/lima-cli/templates" ]; then
+  CLI_HOME="$(cd "$self_dir/../share/lima-cli" && pwd -P)"
+elif [ -d "$self_dir/../templates" ]; then
+  CLI_HOME="$(cd "$self_dir/.." && pwd -P)"
+else
+  echo "lima-cli: ❌ 唔搵到 assets（templates/）。先跑 build-and-deploy.sh 或 lima-cli setup" >&2
+  exit 1
+fi
+export LIMA_CLI_HOME="$CLI_HOME"
+
+# --- 預設 VM 名 = 當前資料夾名（lowercase + sanitize） ---
+default_vm_name() {
+  local base
+  base="$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')"
+  [ -n "$base" ] || base="default"
+  printf '%s' "$base"
+}
+
+usage() {
+  cat <<'EOF'
+lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
+
+用法:
+  lima-cli setup                       一次性：裝 Lima(免Admin+SHA256) + 部署 CLI/模板/guides/skills
+  lima-cli create-vm [name] [flags]    建加固 VM（自動驗證）。name 預設 = 當前資料夾名
+  lima-cli verify-vm [name]            14 項驗證（工具鏈/出站/唯讀掛載/posture）
+  lima-cli version                     版本
+  lima-cli help                        本說明
+
+create-vm flags（傳俾 scripts/create-vm.sh）:
+  --cpus N           CPU 數
+  --memory SIZE      記憶體（例如 4GiB）
+  --disk SIZE        磁碟 GiB（thin provisioning）
+  --skip-tts-skill   唔安裝 free-tts skill
+  --dry-run          只顯示會建咩，唔真係建
+
+語義:
+  * 所有指令喺「用家當時所在目錄」執行，預設值（VM 名）亦取自該目錄名
+  * CLI 安裝喺 ~/.local/bin，assets 喺 ~/.local/share/lima-cli — 與 CWD 無關
+
+例子:
+  cd ~/projects/my-app && lima-cli create-vm        # 建 VM 名 my-app
+  lima-cli verify-vm my-app                         # 驗證
+  limactl shell my-app                              # 進入 VM
+EOF
+}
+
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift || true
+
+case "$cmd" in
+  setup)
+    export PATH="$HOME/.local/bin:$PATH"
+    echo "==> [1/3] Lima"
+    if command -v limactl >/dev/null 2>&1; then
+      echo "    已安裝: $(limactl --version)"
+    else
+      echo "    執行免 Admin 安裝（官方 tarball + SHA256 校驗）..."
+      bash "$CLI_HOME/scripts/install-lima.sh"
+    fi
+    echo "==> [2/3] 目錄"
+    mkdir -p "$HOME/lima-shared" "$HOME/.local/bin"
+    echo "    ~/lima-shared OK"
+    echo "==> [3/3] 部署 scripts / template / guides / skills"
+    bash "$CLI_HOME/scripts/build-and-deploy.sh"
+    echo
+    case ":$PATH:" in
+      *":$HOME/.local/bin:"*) echo "✅ setup 完成" ;;
+      *) echo "⚠️  記得將 ~/.local/bin 加入 PATH: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+    esac
+    echo "   下一步: cd <project> && lima-cli create-vm"
+    ;;
+
+  create-vm)
+    export PATH="$HOME/.local/bin:$PATH"
+    dry=0
+    _args=()
+    for _a in "$@"; do
+      if [ "$_a" = "--dry-run" ]; then dry=1; else _args+=("$_a"); fi
+    done
+    if [ ${#_args[@]} -gt 0 ]; then set -- "${_args[@]}"; else set --; fi
+    name=""
+    if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then name="$1"; shift; fi
+    [ -n "$name" ] || name="$(default_vm_name)"
+    if [ "$dry" = 1 ]; then
+      echo "DRY RUN — 會建立加固 VM:"
+      echo "  vm name:  $name"
+      echo "  cwd:      $PWD"
+      echo "  template: $CLI_HOME/templates/hardened.yaml"
+      echo "  script:   $CLI_HOME/scripts/create-vm.sh"
+      echo "實際執行: lima-cli create-vm $name $*"
+      exit 0
+    fi
+    exec bash "$CLI_HOME/scripts/create-vm.sh" "$name" "$@"
+    ;;
+
+  verify-vm)
+    export PATH="$HOME/.local/bin:$PATH"
+    name=""
+    if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then name="$1"; shift; fi
+    [ -n "$name" ] || name="$(default_vm_name)"
+    exec bash "$CLI_HOME/scripts/verify-vm.sh" "$name" "$@"
+    ;;
+
+  version|--version|-v)
+    echo "lima-cli $VERSION"
+    echo "assets: $CLI_HOME"
+    ;;
+
+  help|--help|-h)
+    usage
+    ;;
+
+  *)
+    echo "lima-cli: 未知指令: $cmd（用 lima-cli help）" >&2
+    exit 1
+    ;;
+esac
