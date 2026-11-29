@@ -72,6 +72,16 @@ guest 內嘅共享路徑由 Mac 用戶名砌成。腳本用 `ls -d /Users/*/lima
 `--allow-host-loopback` 只會反轉 host-loopback 一項。provenance marker 會記 `mode=optin`，
 驗證會將嗰行降級做 WARN。
 
+### Host loopback proxy（Clash／Surge 等）
+
+如果 Mac 環境有 `http_proxy=http://127.0.0.1:7890` 呢類 loopback proxy，Lima 會自動改寫成
+`http://192.168.x.x:7890` 再帶入 guest；但預設 `hostLoopback: false` 之下 guest 掂唔到，
+結果 apt／npm／pip 全部 timeout（E2E 實測踩過）。
+
+`create-vm.sh` 開 VM 時會偵測並清走呢啲 proxy 變數（guest 直連），亦會印警告。
+如果你真係要 guest 經 proxy 上網：加 `--allow-host-loopback`，並確保 proxy 監聽 LAN
+（例如 Clash「Allow LAN」開到 `0.0.0.0:7890`），而唔止綁 `127.0.0.1`。
+
 ## 資源規劃
 
 | 類型 | `--cpus` | `--memory` | `--disk` | 用途 |

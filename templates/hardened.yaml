@@ -101,15 +101,50 @@ provision:
     script: |
       #!/bin/bash
       set -eux
-      # opencode：npm 官方 package，全局裝到 /usr/local/bin（帶重試）
+      # host loopback proxy 被 Lima 改寫成 192.168.x.x:<port> 時 guest 連唔到，
+      # 所以先清走 proxy 直連；真係失敗先用返 host 帶落嚟嘅 proxy 再試。
+      ORIG_HTTP_PROXY="${http_proxy:-}"; ORIG_HTTPS_PROXY="${https_proxy:-}"
+      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy || true
+      npm_install() {
+        sudo npm install -g opencode-ai --fetch-retries=5
+      }
+      ok=0
       for i in 1 2 3; do
-        sudo npm install -g opencode-ai --fetch-retries=5 && break
-        echo "npm attempt $i failed, retrying in 10s..."
+        npm_install && { ok=1; break; }
+        echo "direct npm attempt $i failed, retrying in 10s..."
         sleep 10
       done
+      if [ "$ok" != 1 ] && [ -n "$ORIG_HTTPS_PROXY" ]; then
+        echo "direct npm failed, retrying via host proxy"
+        export http_proxy="$ORIG_HTTP_PROXY" https_proxy="$ORIG_HTTPS_PROXY"
+        for i in 1 2 3; do
+          npm_install && { ok=1; break; }
+          echo "proxy npm attempt $i failed, retrying in 10s..."
+          sleep 10
+        done
+      fi
+      [ "$ok" = 1 ]
       # edge-tts：獨立 venv + symlink 到 ~/.local/bin（Ubuntu login shell PATH 已包含）
       python3 -m venv ~/.local/share/venvs/free-tts
-      ~/.local/share/venvs/free-tts/bin/pip install --quiet --retries 5 edge-tts
+      pip_install() {
+        ~/.local/share/venvs/free-tts/bin/pip install --quiet --retries 5 edge-tts
+      }
+      ok=0
+      for i in 1 2 3; do
+        pip_install && { ok=1; break; }
+        echo "direct pip attempt $i failed, retrying in 10s..."
+        sleep 10
+      done
+      if [ "$ok" != 1 ] && [ -n "$ORIG_HTTPS_PROXY" ]; then
+        echo "direct pip failed, retrying via host proxy"
+        export http_proxy="$ORIG_HTTP_PROXY" https_proxy="$ORIG_HTTPS_PROXY"
+        for i in 1 2 3; do
+          pip_install && { ok=1; break; }
+          echo "proxy pip attempt $i failed, retrying in 10s..."
+          sleep 10
+        done
+      fi
+      [ "$ok" = 1 ]
       mkdir -p ~/.local/bin
       ln -sf ~/.local/share/venvs/free-tts/bin/edge-tts ~/.local/bin/edge-tts
       # 自我驗證（任一失敗即中止，cloud-init 會報 error 方便排查）
