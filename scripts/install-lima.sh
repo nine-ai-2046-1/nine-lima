@@ -61,3 +61,4 @@ echo "==> 驗證"
 printf '\n✅ Lima 安裝完成\n'
 printf '   記得載入 PATH: export PATH="$HOME/.local/bin:$PATH"\n'
 printf '   下一步: ./scripts/create-vm.sh <vm-name>\n'
+printf '   Cloudflare Tunnel VM: ./scripts/create-vm-ct.sh --help\n'

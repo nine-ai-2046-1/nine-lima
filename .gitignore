@@ -25,3 +25,13 @@ rustc-ice-*.txt
 
 # macOS
 .DS_Store
+
+# nine-lima local secrets — never commit tunnel tokens, service passwords, or Access secrets
+.env
+.env.*
+*.pem
+*.key
+service.json
+**/.cloudflared/
+**/tunnel.token
+**/*access-client-secret*

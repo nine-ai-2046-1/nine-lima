@@ -3,6 +3,8 @@
 > 貫徹方針：**「預設全封鎖，遇到阻礙先逐樣解鎖」**。
 > 本文件記錄日常開發如果遇到限制，點樣用最安全嘅方式一步一步解開。
 
+**hardened-ct 唔適用下面嘅 hostLoopback / port forward 解鎖。** `create-vm-ct` 嘅 VM 必須保持 `hostLoopback: false`（macOS vz）、`portForwards` 用 ignore 規則、OpenCode 只聽 guest `127.0.0.1`、遠端入口只係 guest 入面嘅 `cloudflared`。唔好為咗方便把 `hostLoopback` 改返 `true`，亦唔好把 service port forward 去 host。細節見 [06-cloudflare-tunnel-vm.md](./06-cloudflare-tunnel-vm.md)。下面「雙 VM 互通」係一般 `hardened` 模板嘅解鎖，唔係 ct。
+
 ---
 
 ## 🌟 核心場景：雙 VM 互通與 Web/WebSocket 服務 (已實測驗證 ✅)

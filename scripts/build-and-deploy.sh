@@ -109,16 +109,23 @@ echo "═══ Phase 2: deploy → live locations ═══"
 put "$SRC_ROOT/bin/lima-cli" "$HOME/.local/bin/lima-cli" 755
 
 # 2.2 模板（有改動先備份現有）
-TPL_DST="$HOME/.lima/_templates/hardened.yaml"
-if [ -f "$TPL_DST" ] && ! cmp -s "$SRC_ROOT/templates/hardened.yaml" "$TPL_DST"; then
-  if [ "$DRY" = 1 ]; then
-    echo "  [更新+備份] $TPL_DST"
-  else
-    cp "$TPL_DST" "$TPL_DST.bak.$(date +%Y%m%d%H%M%S)"
-    echo "  📦 舊模板已備份: $TPL_DST.bak.$(date +%Y%m%d%H%M%S)"
+deploy_template() {
+  local src="$1" dst="$2"
+  if [ -f "$dst" ] && ! cmp -s "$src" "$dst"; then
+    if [ "$DRY" = 1 ]; then
+      echo "  [更新+備份] $dst"
+    else
+      local bak="$dst.bak.$(date +%Y%m%d%H%M%S)"
+      cp "$dst" "$bak"
+      echo "  📦 舊模板已備份: $bak"
+    fi
   fi
-fi
-put "$SRC_ROOT/templates/hardened.yaml" "$TPL_DST"
+  put "$src" "$dst"
+}
+TPL_DST="$HOME/.lima/_templates/hardened.yaml"
+TPL_CT_DST="$HOME/.lima/_templates/hardened-ct.yaml"
+deploy_template "$SRC_ROOT/templates/hardened.yaml" "$TPL_DST"
+deploy_template "$SRC_ROOT/templates/hardened-ct.yaml" "$TPL_CT_DST"
 
 # 2.3 guides → ~/lima-shared/nine-lima/guides（Mac 同 VM 都可見，VM 內唯讀）
 if [ -d "$SRC_ROOT/guides" ]; then
@@ -165,6 +172,14 @@ elif [ "$DRY" = 1 ]; then
   echo "  ℹ️  template 未安裝（deploy 時會裝）"
 else
   echo "  ❌ template 唔存在"
+  CHECKS_OK=0
+fi
+if [ -f "$TPL_CT_DST" ]; then
+  echo "  ✅ template → $TPL_CT_DST"
+elif [ "$DRY" = 1 ]; then
+  echo "  ℹ️  hardened-ct template 未安裝（deploy 時會裝）"
+else
+  echo "  ❌ hardened-ct template 唔存在"
   CHECKS_OK=0
 fi
 if command -v opencode >/dev/null 2>&1; then
