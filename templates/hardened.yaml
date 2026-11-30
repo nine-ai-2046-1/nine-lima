@@ -96,9 +96,10 @@ provision:
     script: |
       #!/bin/bash
       set -eux
-      # opencode：npm 官方 package，全局裝到 /usr/local/bin（帶重試）
+      # opencode v2：官方 npm package @opencode/cli（不 pin 版本 = 跟 latest）
+      # 注意：舊 package 'opencode-ai' 停滯喺 v1，唔好再用
       for i in 1 2 3; do
-        sudo npm install -g opencode-ai --fetch-retries=5 && break
+        sudo npm install -g @opencode/cli --fetch-retries=5 && break
         echo "npm attempt $i failed, retrying in 10s..."
         sleep 10
       done
