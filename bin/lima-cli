@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # ====================================================================
 # lima-cli — 加固 Lima VM 一鍵開箱 CLI（nine-lima）
-# 用法: lima-cli setup | create-vm [name] | verify-vm [name] | version | help
+# 用法: lima-cli setup | create-vm [name] | create-vm-ct [name] | verify-vm [name] | verify-vm-ct [name] | version | help
 #
 # 路徑規則：CLI 自己解析 assets（templates/scripts）位置，
 #           但一切預設值/工作目錄以「用家當時 CWD」為準，永不 cd 入安裝目錄。
 # ====================================================================
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # --- 解析自己嘅真實位置（跟 symlink） ---
 self="${BASH_SOURCE[0]}"
@@ -49,7 +49,9 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
 用法:
   lima-cli setup                       一次性：裝 Lima(免Admin+SHA256) + 部署 CLI/模板/guides/skills
   lima-cli create-vm [name] [flags]    建加固 VM（自動驗證）。name 預設 = 當前資料夾名
-  lima-cli verify-vm [name]            14 項驗證（工具鏈/出站/唯讀掛載/posture）
+  lima-cli create-vm-ct [name] [flags] 建 hardened-ct：guest 內 Cloudflare Tunnel + opencode service
+  lima-cli verify-vm [name]            工具鏈 / 出站 / 唯讀掛載 / posture
+  lima-cli verify-vm-ct [name]         hardened-ct：127.0.0.1、remote=false、隔離、Access 邊緣
   lima-cli version                     版本
   lima-cli help                        本說明
 
@@ -60,6 +62,20 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
   --skip-tts-skill   唔安裝 free-tts skill
   --dry-run          只顯示會建咩，唔真係建
 
+create-vm-ct 必要 flags（詳細：lima-cli create-vm-ct --help）:
+  --domain --human-hostname --api-hostname
+  --account-id --zone-id --tunnel-name --tunnel-id
+  --tunnel-token-file --access-email --access-idp
+  --access-client-id --access-client-secret-file
+  可選：--service-port（預設 4096）--service-password-file --cpus --memory --disk
+        --skip-tts-skill --dry-run --non-interactive --reconfigure
+        --verify-remote --rotate-service-password
+        --allow-qemu --apply-qemu-isolation   （只限 Linux；兩個要一齊）
+
+  Cloudflare 帳號、zone、tunnel、hostname、email、token、password
+  全部喺建立時先提供。repo / 模板入面只有示意值。
+  macOS 用 vz + hostLoopback false。Linux/qemu 唔會靜默降級。
+
 語義:
   * 所有指令喺「用家當時所在目錄」執行，預設值（VM 名）亦取自該目錄名
   * CLI 安裝喺 ~/.local/bin，assets 喺 ~/.local/share/lima-cli — 與 CWD 無關
@@ -68,6 +84,7 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
   cd ~/projects/my-app && lima-cli create-vm        # 建 VM 名 my-app
   lima-cli verify-vm my-app                         # 驗證
   limactl shell my-app                              # 進入 VM
+  lima-cli create-vm-ct --help                      # Cloudflare Tunnel VM 全套 flags
 EOF
 }
 
@@ -95,6 +112,7 @@ case "$cmd" in
       *) echo "⚠️  記得將 ~/.local/bin 加入 PATH: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
     esac
     echo "   下一步: cd <project> && lima-cli create-vm"
+    echo "   要 Cloudflare Tunnel: lima-cli create-vm-ct --help"
     ;;
 
   create-vm)
@@ -120,12 +138,22 @@ case "$cmd" in
     exec bash "$CLI_HOME/scripts/create-vm.sh" "$name" "$@"
     ;;
 
+  create-vm-ct)
+    export PATH="$HOME/.local/bin:$PATH"
+    exec bash "$CLI_HOME/scripts/create-vm-ct.sh" "$@"
+    ;;
+
   verify-vm)
     export PATH="$HOME/.local/bin:$PATH"
     name=""
     if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then name="$1"; shift; fi
     [ -n "$name" ] || name="$(default_vm_name)"
     exec bash "$CLI_HOME/scripts/verify-vm.sh" "$name" "$@"
+    ;;
+
+  verify-vm-ct)
+    export PATH="$HOME/.local/bin:$PATH"
+    exec bash "$CLI_HOME/scripts/verify-vm-ct.sh" "$@"
     ;;
 
   version|--version|-v)

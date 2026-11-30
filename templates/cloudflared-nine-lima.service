@@ -1,0 +1,16 @@
+# Installed into the guest by create-vm-ct. No token belongs in this unit.
+# The tunnel token is a mode-600 file: /etc/cloudflared/tunnel.token
+[Unit]
+Description=nine-lima Cloudflare Tunnel (managed config, token file)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run --token-file /etc/cloudflared/tunnel.token
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

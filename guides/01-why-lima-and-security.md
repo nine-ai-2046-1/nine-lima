@@ -91,6 +91,8 @@ Lima 並非名不見經傳嘅個人小專案，而係現代雲原生基礎設施
 └───────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+`templates/hardened.yaml` 而家係 `hostLoopback: true`（指南 05 嘅解鎖，俾 guest 用 host loopback 代理）。要「guest 摸唔到 host loopback」加 Cloudflare Tunnel，用 `templates/hardened-ct.yaml` / `lima-cli create-vm-ct`（指南 06）。嗰個模板先至係 `hostLoopback: false`，而且只喺 macOS `vz` 生效。
+
 **核心安全原則總結**：
 1. **VM 就算完全失陷（Compromised）**，黑客亦改唔到 Mac 上嘅任何重要文檔或設定。
 2. **VM 碰唔到 Mac 本地服務**，防止惡意代碼探測本機其他開發伺服器（例如本地資料庫、內部 API）。

@@ -23,6 +23,8 @@ limactl start template:hardened --name=sandbox
 ```
 該 VM 會完全隔離，喺 `sandbox` 裝嘅任何嘢絕唔會影響到 `hardened`。
 
+要每部 VM 各自一條 Cloudflare Tunnel（一部 VM = 一條 tunnel = 一個 service password = 一粒 Service Token），用 `lima-cli create-vm-ct` 而唔係重用同一條 tunnel。見 [06-cloudflare-tunnel-vm.md](./06-cloudflare-tunnel-vm.md)。
+
 ### 2. 自訂 CPU 與記憶體規格
 可根據任務負載，喺啟動時動態指定資源參數：
 ```bash

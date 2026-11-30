@@ -12,7 +12,7 @@
 如果你係一個接收到呢個專案嘅 AI Agent，請先閱讀以下定位：
 1. **本機環境**：macOS (Apple Silicon `arm64`)，當前用戶**冇 admin/root 權限**。
 2. **二進制檔案位置**：`~/.local/bin/limactl` 及 `~/.local/bin/lima`（已加入 PATH）。
-3. **加固模板**：位於 `~/.lima/_templates/hardened.yaml`。
+3. **加固模板**：位於 `~/.lima/_templates/hardened.yaml`。Cloudflare Tunnel 變體係 `~/.lima/_templates/hardened-ct.yaml`（由 `lima-cli create-vm-ct` 安裝；帳號同 token 唔喺模板入面）。
 4. **現有執行中 VM**：名稱為 `oc1` 及 `oc2`，驅動為 Apple 原生 `vz`。
 5. **安全原則**：**「預設全封鎖，遇到阻礙先逐樣解鎖」**。任何時候都唔好隨意打開 Mac 全盤寫入權限或綁定 `0.0.0.0` 網絡。
 
@@ -50,6 +50,12 @@
 - 如何在 VM 內啟用 Docker/containerd
 - 常見指令速查表 (Cheat Sheet)
 
+### 6. [06-cloudflare-tunnel-vm.md](./06-cloudflare-tunnel-vm.md) — hardened-ct / create-vm-ct
+- Guest 內 `opencode service`（127.0.0.1、remote=false）+ `cloudflared`
+- Access（人：Allow + email + MFA；API：Service Auth）+ service password，兩層，冇 Bypass
+- 所有 Cloudflare ID / hostname / token 都係 CLI flag，唔寫入 repo
+- macOS `vz` + `hostLoopback: false`；Linux/qemu 要另外顯式隔離
+
 ---
 
 ## 📦 一鍵開箱 (One-shot Bootstrap) — 推薦
@@ -76,9 +82,13 @@ limactl shell tts-for-agent
 | 檔案 | 用途 |
 |---|---|
 | `templates/hardened.yaml` | 加固模板：vz 驅動、純 NAT 出站、唯讀 `~/lima-shared` 掛載、SSH 加固、containerd 關閉，並附 system/user provisioning 裝齊 Node.js/npm、Python3/pip、opencode、edge-tts |
+| `templates/hardened-ct.yaml` | hardened 嘅 Tunnel 變體：同樣 vz，但 `hostLoopback: false`、禁止 guest port forward、guest 內裝 cloudflared 同 opencode 2.4.2。冇任何 Cloudflare 帳號資料 |
 | `scripts/install-lima.sh` | 免 Admin 安裝 Lima 到 `~/.local`（官方 tarball + SHA256SUMS 校驗，按指南 02） |
 | `scripts/create-vm.sh` | 一鍵開箱：安裝模板 → 建立/啟動 VM → 裝 free-tts skill → 自動跑驗證 |
+| `scripts/create-vm-ct.sh` | 用 hardened-ct 建立 VM。帳號、hostname、token、email 全部由 flag / prompt 提供 |
 | `scripts/verify-vm.sh` | 驗證工具鏈、出站網絡、唯讀掛載邊界、network posture |
+| `scripts/verify-vm-ct.sh` | 驗證 127.0.0.1、remote=false、port ignore、tunnel unit、公開 URL 冇 Bypass |
+| `scripts/qemu-host-isolate.sh` | 只限 Linux/qemu 嘅可選 host nft + cgroup 隔離。macOS 唔使跑 |
 
 ### create-vm.sh 選項
 
@@ -92,6 +102,8 @@ limactl shell tts-for-agent
 
 開箱完成時會自動跑 `verify-vm.sh`，全部 PASS 先算成功。
 
+Cloudflare Tunnel VM 唔係只改個名。用 `lima-cli create-vm-ct`（或 `./scripts/create-vm-ct.sh`），flags 見 [06-cloudflare-tunnel-vm.md](./06-cloudflare-tunnel-vm.md)。`create-vm` 唔會裝 tunnel。
+
 ---
 
 ## 🤖 lima-cli + Coding Agent 集成
@@ -101,7 +113,9 @@ limactl shell tts-for-agent
 ```bash
 ./bin/lima-cli setup        # 一次性：裝 Lima + 部署 CLI/模板/guides/skills
 lima-cli create-vm          # 喺 project 目錄：建加固 VM（名 = folder 名）
-lima-cli verify-vm          # 14 項驗證
+lima-cli verify-vm          # 工具鏈 / 出站 / 唯讀掛載 / posture
+lima-cli create-vm-ct --help   # Cloudflare Tunnel VM（ID 全部由 flag 提供）
+lima-cli verify-vm-ct       # ct 隔離同 Access 邊緣
 ```
 
 ### Agent Skill（`/lima-cli` 觸發）

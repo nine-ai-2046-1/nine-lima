@@ -107,6 +107,8 @@ provision:
 limactl start template:hardened --name=hardened --progress
 ```
 
+Cloudflare Tunnel 變體係另一個模板 `templates/hardened-ct.yaml`，用 `lima-cli create-vm-ct` 建立。佢保持 macOS `vmType: vz`，但 `hostLoopback` 係 `false`，而且禁止把 guest 端口轉去 host。帳號、hostname、token 唔寫入模板，見 [06-cloudflare-tunnel-vm.md](./06-cloudflare-tunnel-vm.md)。
+
 ---
 
 ## 三、 自動化安全合規驗證 (19 項測試)

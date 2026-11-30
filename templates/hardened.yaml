@@ -2,6 +2,10 @@
 # HARDENED Lima template — "預設全封鎖，遇到阻礙先逐樣解鎖"
 # Ready-to-use: Ubuntu + Node.js/npm + Python3/pip + opencode + edge-tts
 #
+# macOS / vz 行為以本檔為準（vmType: vz、hostLoopback: true）。
+# 要 guest 內 Cloudflare Tunnel 遠端入口，用 templates/hardened-ct.yaml
+# 同 lima-cli create-vm-ct。唔好喺本檔寫入任何 tunnel / Access 憑證。
+#
 # 一鍵開箱（推薦）：只需要提供 VM 名稱
 #   ./scripts/create-vm.sh <vm-name>
 #
