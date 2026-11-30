@@ -41,10 +41,17 @@ check_cmd git      'git --version'
 
 echo "═══ 2. free-tts skill ═══"
 if run 'test -f ~/.config/opencode/skills/free-tts/SKILL.md'; then
-  if run 'opencode debug skill' | grep -q '"name": "free-tts"'; then
-    ok "skill installed & detected by opencode"
-  else
+  # v1 opencode 有 debug skill 可以直接列出；v2 (@opencode/cli) 冇呢個子命令
+  # （會印 help），所以 fallback 到驗證檔案 + frontmatter 有效性
+  _out="$(run 'opencode debug skill' 2>/dev/null || true)"
+  if printf '%s' "$_out" | grep -q '"name": "free-tts"'; then
+    ok "skill installed & detected by opencode (debug skill)"
+  elif printf '%s' "$_out" | grep -q '"name"'; then
     bad "skill file exists but NOT detected by opencode"
+  elif run 'grep -q "^name: free-tts" ~/.config/opencode/skills/free-tts/SKILL.md && grep -q "^description:" ~/.config/opencode/skills/free-tts/SKILL.md'; then
+    ok "skill deployed with valid frontmatter (opencode v2: loads at session start)"
+  else
+    bad "skill file exists but frontmatter invalid (會被過濾)"
   fi
 else
   echo "  ⚪ SKIP: free-tts skill 未安裝（係咪用了 --skip-tts-skill？）"
