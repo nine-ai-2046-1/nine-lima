@@ -305,9 +305,9 @@ accepted consciously or newly scoped:
 
 | Finding | Severity | Mapped issue(s) |
 |---|---|---|
-| F-01 skill download no integrity | High | NIN-279 + **GAP** (pinning policy) |
-| F-02 template three-way drift | Medium | **GAP** |
-| F-03 Lima pin narrow | Low | **GAP** (minor) |
+| F-01 skill download no integrity | High | NIN-279 (pinning folded in) |
+| F-02 template three-way drift | Medium | **GAP → sibling issue under NIN-260** |
+| F-03 Lima pin narrow | Low | NIN-269 (accepted residual risk) |
 | F-04 guest reaches LAN | High | NIN-271 (w/ NIN-270, NIN-272) |
 | F-05 hostLoopback lateral paths | High | NIN-273, NIN-264, NIN-267 |
 | F-06 no guest firewall | Medium | NIN-264 |
@@ -320,22 +320,249 @@ accepted consciously or newly scoped:
 | F-13 free-tts + verify dependency | Info | NIN-279 (blast radius: verify-vm.sh) |
 | F-14 cron baseline works | Info | NIN-278 |
 | F-15 toolchain inventory | Info | NIN-274, NIN-276, NIN-277, NIN-266 |
-| F-16 guides contradict reality | Medium | **GAP** |
+| F-16 guides contradict reality | Medium | NIN-279 + `verify-vm.sh` (folded in) |
 | F-17 host-firewall claim unverified | Low | NIN-264 |
-| F-18 no monitoring/detection | Low | **GAP** |
+| F-18 no monitoring/detection | Low | Deferred residual risk (no issue) |
 
 **Gaps not covered by any sibling issue** (call-outs per acceptance
-criteria): skill-download integrity policy (F-01), template consistency
-check (F-02), documentation/verification consistency (F-16), detection and
-monitoring (F-18), plus the minor F-03 pin widening.
+criteria), with reviewer dispositions (2026-12-01, GrokBot同學):
+
+| Gap | Disposition |
+|---|---|
+| F-01 skill-download integrity policy | Fold into **NIN-279** (and any later skill/tool download) |
+| F-02 template consistency check | **Sibling issue under NIN-260** (decided 2026-12-01): warn/fail when a running VM's `lima.yaml` has drifted from the repo template |
+| F-16 docs / verify consistency | Fold into **NIN-279 + `verify-vm.sh`** — verify must match the intended end state |
+| F-18 detection / monitoring | **Deferred residual risk**; no new issue unless requested |
+| F-03 Lima pin widening | **Accepted residual risk**, documented under **NIN-269**; no new issue unless the pin proves unsafe |
 
 ## Verification of this audit
 
 - Every finding above cites `file:line` from `dev/enhancement` or a probe
   executed this session against `wallstreet`/this host (outputs summarized
-  inline; session transcript is the raw evidence).
+  inline; full commands and raw results are in the Evidence appendix below).
 - Positive controls were proved, not assumed: read-only mount (write
   attempt failed), inbound isolation (no wildcard host listener), LAN path
   (real-neighbour ping), loopback path (canary listener), service auth
   (401 without credentials).
 - No fix from sibling issues was implemented in this audit, per scope.
+
+---
+
+## Appendix A — Evidence: commands and results
+
+All probes run 2026-12-01 on this host (macOS, Lima 2.3.0) against the
+running VM `wallstreet` (Ubuntu 26.10, built from the hardened template).
+Outputs are verbatim or trimmed only where marked `…`.
+
+### A.1 Which VMs come from the hardened template (evidence base)
+
+```sh
+$ grep -E '^(vmType|upgradePackages)' ~/.lima/{oc1,oc2,wallstreet}/lima.yaml
+oc1/lima.yaml:      vmType: vz  # Apple Virtualization framework …
+oc1/lima.yaml:      upgradePackages: true
+oc2/lima.yaml:      vmType: vz …
+oc2/lima.yaml:      upgradePackages: true
+wallstreet/lima.yaml: vmType: vz …
+wallstreet/lima.yaml: upgradePackages: true
+```
+
+`default` has `vmType: null` (not hardened-template built) and was excluded
+from live probing.
+
+### A.2 Template drift — repo vs deployed (F-02)
+
+```sh
+$ diff templates/hardened.yaml ~/.lima/_templates/hardened.yaml
+2,12c2,4
+< # HARDENED Lima template — "預設全封鎖，遇到阻礙先逐樣解鎖"
+…
+> # HARDENED Lima template — "lock everything first, unlock when blocked"
+> # Posture: read-only Mac access, outbound-only internet, localhost-only
+> #          ports, no host-loopback access, vz driver, no containerd.
+…
+68,113c55,56
+<       … apt_install() { apt-get install -y -q … nodejs npm python3 python3-pip … }
+<       … sudo npm install -g @opencode/cli …
+<       … python3 -m venv ~/.local/share/venvs/free-tts …
+---
+>       # node + npm + npx straight from Ubuntu's signed archive (no curl|bash scripts)
+>       apt-get install -y -q nodejs npm ca-certificates
+(exit 1 — files differ)
+```
+
+Third state — the running VM's actual config carries an extra writable
+mount not present in either file above:
+
+```sh
+$ grep -n -A6 '^mounts:' ~/.lima/wallstreet/lima.yaml
+19:mounts:
+24:- location: "~/lima-shared"
+25:  writable: false
+26:# Narrow writable output directory (only for delivering rendered files back to the Mac)
+27:- location: "~/lima-shared/out"
+28:  writable: true
+```
+
+### A.3 Guest trust-boundary probes (F-04, F-05, B1, B2, B3)
+
+```sh
+$ limactl shell wallstreet -- bash -lc '…'
+--- whoami / sudo ---
+lima
+uid=502(lima) gid=1000(lima) groups=1000(lima),998(systemd-journal)
+
+--- listening ports ---
+LISTEN 0 4096 127.0.0.54:53      0.0.0.:*
+LISTEN 0 512  127.0.0.1:49374    0.0.0.0:*   users:(("opencode",pid=2336,fd=10))
+LISTEN 0 4096 0.0.0.0:22         0.0.0.:*      ← guest sshd (NAT'd, not host-reachable)
+
+--- lima-shared mount ---
+lima-0c1ea9baa1fd85b9 on /Users/IMTCRS/lima-shared type virtiofs (ro,relatime)
+lima-630bb822b863e185 on /Users/IMTCRS/lima-shared/out type virtiofs (rw,relatime)
+
+--- ufw/iptables ---
+Status: inactive                                        ← F-06
+
+--- outbound proxy env ---
+no_proxy=127.0.0.1,localhost,::1
+NO_PROXY=127.0.0.1,localhost,::1
+```
+
+Sudo (F-08):
+
+```sh
+$ limactl shell wallstreet -- bash -lc 'sudo -n -l'
+User lima may run the following commands on lima-wallstreet:
+    (ALL) NOPASSWD: ALL
+$ limactl shell wallstreet -- bash -lc 'sudo -n cat /etc/sudoers.d/*'
+# User rules for lima
+lima ALL=(ALL) NOPASSWD:ALL
+```
+
+Connectivity matrix (each cell an explicit probe):
+
+```sh
+# guest → Mac loopback canary (host python listener on 127.0.0.1:18923)
+$ limactl shell wallstreet -- bash -lc \
+  "timeout 3 bash -c 'exec 3<>/dev/tcp/host.lima.internal/18923 && cat <&3'"
+LOOPBACK-OK                          ← hostLoopback path OPEN (F-05)
+
+# guest → Mac LAN IP canary (host listener on 0.0.0.0:18924)
+$ limactl shell wallstreet -- bash -lc \
+  "timeout 3 bash -c 'exec 3<>/dev/tcp/10.129.13.222/18924 && cat <&3'"
+LAN-OK                               ← guest reaches host LAN interface (F-05)
+# host side: accepted from ('10.129.13.222', 64830)
+
+# guest → real LAN neighbour (ARP entry on host: 10.129.12.2 at 0:9:f:9:1:1a)
+$ limactl shell wallstreet -- bash -lc \
+  "ping -c1 -W1 10.129.12.2"
+PING OK -> LAN REACHABLE             ← F-04 (control: 10.129.13.1 has no ARP
+                                       entry anywhere and fails — not evidence)
+
+# guest → another host-forwarded port (wallstreet's own SSH forward, 57175)
+$ limactl shell wallstreet -- bash -lc \
+  "timeout 2 bash -c 'exec 3<>/dev/tcp/host.lima.internal/57175 && head -c60 <&3'"
+SSH-2.0-OpenSSH_10.5p1 Ubuntu-1ubuntu3.1   ← guest reaches forwarded ports (F-05)
+
+# guest → internet (control)
+$ limactl shell wallstreet -- bash -lc 'curl -s -o /dev/null -w "%{http_code}\n" --max-time 6 https://example.com'
+200
+```
+
+Host-side inbound isolation (B1):
+
+```sh
+$ lsof -nP -iTCP -sTCP:LISTEN | awk '$9 ~ /0\.0\.0\.0|\*'
+(no output — nothing binds wildcard on host)
+
+$ lsof -nP -iTCP -sTCP:LISTEN | grep -i lima
+limactl 14005 IMTCRS 7u  IPv4 … TCP 127.0.0.1:57176 (LISTEN)
+limactl 14005 IMTCRS 21u IPv4 … TCP 127.0.0.1:57175 (LISTEN)
+limactl 14005 IMTCRS 60u IPv4 … TCP 127.0.0.1:49374 (LISTEN)
+
+$ /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate
+Firewall is enabled. (State = 1)
+```
+
+### A.4 opencode service exposure (F-11)
+
+```sh
+$ curl -s -o /dev/null -w 'GET / -> %{http_code}\n' http://127.0.0.1:49374/
+GET / -> 200                        # SPA shell only
+$ curl -s http://127.0.0.1:49374/api/session
+{"_tag":"UnauthorizedError","message":"Authentication requir…"}
+$ curl -s -o /dev/null -w 'POST /session -> %{http_code}\n' -X POST \
+    -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:49374/session
+POST /session -> 405
+
+# same service reached from the guest via the host-loopback path (F-05):
+$ limactl shell wallstreet -- bash -lc \
+  "curl -s -o /dev/null -w 'guest->opencode svc: %{http_code}\n' \
+   http://host.lima.internal:49374/"
+guest->opencode svc: 200
+
+# auth material sits plaintext in the guest:
+$ limactl shell wallstreet -- bash -lc 'cat ~/.config/opencode/service.json'
+{"password": "<redacted here>"}
+```
+
+### A.5 Update, AppArmor, cron, packages (F-09, F-10, F-14, F-15)
+
+```sh
+$ limactl shell wallstreet -- bash -lc 'systemctl is-enabled unattended-upgrades; systemctl is-active unattended-upgrades'
+enabled
+active
+$ limactl shell wallstreet -- bash -lc 'cat /etc/apt/apt.conf.d/20auto-upgrades'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+
+$ limactl shell wallstreet -- bash -lc 'sudo -n aa-status | head -4'
+apparmor module is loaded.
+180 profiles are loaded.
+105 profiles are in enforce mode.
+$ limactl shell wallstreet -- bash -lc 'grep Seccomp /proc/1/status'
+Seccomp:	0                            # normal for VMs; containerd disabled
+
+$ limactl shell wallstreet -- bash -lc 'journalctl -u cron -n 2 --no-pager | tail -1'
+Dec 01 16:17:01 lima-wallstreet CRON[107919]: (root) CMD (cd / && run-parts --report /etc/cron.hourly)
+
+$ limactl shell wallstreet -- bash -lc 'python3 -V; node -v; npm -v; command -v cargo || echo no'
+Python 3.14.8
+v24.19.0
+11.16.0
+/home/lima.guest/.cargo/bin/cargo
+$ limactl shell wallstreet -- bash -lc 'command -v gh; gh auth status'
+/usr/bin/gh
+You are not logged into any GitHub hosts.
+$ limactl shell wallstreet -- bash -lc 'command -v tailscale || echo no; command -v linear || echo no'
+no
+no
+```
+
+### A.6 No stored secrets (B5)
+
+```sh
+$ limactl shell wallstreet -- bash -lc \
+  'ls ~/.config/gh ~/.config/opencode/auth.json ~/.netrc 2>/dev/null || echo "(none)"'
+(none)
+$ limactl shell wallstreet -- bash -lc 'env | grep -iE "token|secret|key" || echo "(none)"'
+(none)
+```
+
+### A.7 Host firewall state (F-17)
+
+```sh
+$ cat /etc/pf.conf | grep -E 'anchor' # stock Apple ruleset only
+scrub-anchor "com.apple/*"
+nat-anchor "com.apple/*"
+rdr-anchor "com.apple/*"
+…
+$ ls /etc/pf.anchors/
+com.apple                              # no Lima/guest anchor present
+$ pfctl -s rules                        # requires admin password — NOT captured
+sudo: a password is required
+```
+
+Caveat recorded honestly: the *running* pf ruleset could not be dumped
+without an admin password, so F-17 rests on file state plus the successful
+guest→host loopback probe in A.3.
