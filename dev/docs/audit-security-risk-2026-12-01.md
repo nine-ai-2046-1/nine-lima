@@ -1,5 +1,9 @@
 # Security and Risk Audit — nine-lima VM creation, configuration, app install and setup
 
+Snapshot for NIN-263. The later proxy decision is D-004 in
+[decisions.md](decisions.md) (NIN-291 / NIN-273). Where they disagree, D-004
+is the current posture.
+
 - Date: 2026-12-01
 - Branch audited: `dev/enhancement` (HEAD `e57f7fc`)
 - Issue: [NIN-263](https://linear.app/nineai/issue/NIN-263/)

@@ -65,11 +65,35 @@ else
   bad "outbound failed (http_code=${code:-none})"
 fi
 proxy="$(run 'echo $http_proxy')"
-if [ -n "$proxy" ]; then
-  echo "  ℹ️  proxy env: $proxy"
-else
-  echo "  ℹ️  proxy env: (none — direct outbound)"
-fi
+mode="$(run 'cat /etc/nine-lima/mode 2>/dev/null' || true)"
+case "$mode" in
+  proxy)
+    if [ -n "$proxy" ]; then
+      ok "proxy mode ($proxy)"
+    else
+      bad "proxy mode but http_proxy is empty"
+    fi
+    if run 'test -f /etc/apt/apt.conf.d/99nine-lima-proxy && test -f /var/lib/nine-lima/proxy-ready'; then
+      ok "apt proxy config and proxy-ready marker are present"
+    else
+      bad "proxy mode is missing apt proxy config or the ready marker"
+    fi
+    ;;
+  direct)
+    if [ -z "$proxy" ]; then
+      ok "direct mode (no proxy env)"
+    else
+      bad "direct mode but http_proxy is set ($proxy)"
+    fi
+    ;;
+  *)
+    if [ -n "$proxy" ]; then
+      echo "  ℹ️  proxy env: $proxy (no nine-lima mode file)"
+    else
+      echo "  ℹ️  proxy env: (none — direct outbound)"
+    fi
+    ;;
+esac
 
 echo "═══ 4. Storage isolation ═══"
 if run 'echo probe > ~/.verify-write && cat ~/.verify-write && rm ~/.verify-write' >/dev/null; then
@@ -92,8 +116,8 @@ fi
 echo "═══ 5. Network posture ═══"
 HL="$(grep -E '^[[:space:]]*hostLoopback:' "$HOME/.lima/$VM/lima.yaml" 2>/dev/null | awk '{print $2}')"
 case "$HL" in
-  true)  echo "  ℹ️  hostLoopback: true（解鎖：guest 可經 NAT 存取 Mac loopback 服務/代理，指南 05）" ;;
-  false) echo "  ℹ️  hostLoopback: false（嚴格隔離：guest 碰唔到 Mac loopback，指南 01）" ;;
+  true)  echo "  ℹ️  hostLoopback: true（平台未能關掉。proxy 模式要靠 guest egress firewall 封住其餘出口）" ;;
+  false) echo "  ℹ️  hostLoopback: false（guest 經 host.lima.internal 碰唔到 host loopback）" ;;
   *)     echo "  ℹ️  hostLoopback: 未設定" ;;
 esac
 

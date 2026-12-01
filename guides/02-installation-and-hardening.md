@@ -64,11 +64,11 @@ vmType: vz
 # 僅採用用戶模式 NAT，只允許出站請求，無入站路徑，無公網 IP
 networks: []
 
+propagateProxyEnv: false
 networkOpts:
-  # 解鎖（對應指南 05「逐樣解鎖」場景）：允許 Guest 經 NAT 存取 Mac 主機
-  # 127.0.0.1 上嘅服務，例如本機 Clash 代理 (127.0.0.1:7890)。
-  # 代價：VM 內程式亦可連到 Mac 本地服務。要回復嚴格隔離改返 false 並重啟 VM。
-  hostLoopback: true
+  # guest 唔可以經 host.lima.internal 摸到 Mac 127.0.0.1。
+  # 要走 host proxy，用 `lima-cli start-vm <名> --proxy <端口>`，唔好改呢度做 true。
+  hostLoopback: false
 
 # 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀
 mounts:
@@ -104,7 +104,7 @@ provision:
 
 ### 啟動加固 VM：
 ```bash
-limactl start template:hardened --name=hardened --progress
+lima-cli start-vm hardened
 ```
 
 ---

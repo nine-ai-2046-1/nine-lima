@@ -107,6 +107,7 @@ echo "═══ Phase 2: deploy → live locations ═══"
 
 # 2.1 CLI
 put "$SRC_ROOT/bin/lima-cli" "$HOME/.local/bin/lima-cli" 755
+put "$SRC_ROOT/bin/start-vm" "$HOME/.local/bin/start-vm" 755
 
 # 2.2 模板（有改動先備份現有）
 TPL_DST="$HOME/.lima/_templates/hardened.yaml"

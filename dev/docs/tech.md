@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-01 (NIN-263 audit completed)
+Last updated: 2026-12-01 (NIN-291 / NIN-273 start-vm proxy path)
 
 ## Security audit
 
@@ -19,9 +19,12 @@ installs the toolchain, and verifies the result.
 
 | Path | Role |
 |---|---|
-| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `verify-vm` |
+| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm` |
+| `bin/start-vm` | Short command for `lima-cli start-vm` |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
-| `scripts/create-vm.sh` | Installs template, creates/starts VM, optional free-tts skill, runs verification |
+| `scripts/create-vm.sh` | Installs template, then `start-vm`, optional free-tts skill, runs verification |
+| `scripts/start-vm.sh` | Starts the VM and applies direct or `--proxy` policy |
+| `scripts/guest/apply-proxy-policy.sh` | Guest files and the proxy-mode egress firewall |
 | `scripts/verify-vm.sh` | 14-point verification: toolchain, outbound net, read-only mounts, network posture |
 | `scripts/build-and-deploy.sh` | Deploys CLI/template/guides/skills to their usage locations |
 | `templates/hardened.yaml` | The hardened Lima template (see below) |
@@ -34,16 +37,18 @@ Current settings as of this writing:
 
 - `vmType: vz` — Apple Virtualization.framework (avoids QEMU CVEs).
 - `networks: []` — no bridged/vmnet networks; NAT-only outbound.
-- `hostLoopback: true` — guest CAN reach Mac loopback services (e.g. Clash
-  proxy on 127.0.0.1:7890). This is an intentional unlock; see guides/05.
+- `propagateProxyEnv: false` — Lima does not copy the host proxy environment.
+- `hostLoopback: false` — the guest cannot reach host loopback through
+  `host.lima.internal`. Needs Lima 2.3 and `vmType: vz`.
 - `mounts: ~/lima-shared` — single mount, **read-only**.
 - SSH: random local port bound to 127.0.0.1, no agent forwarding, no X11,
   does not load host `~/.ssh` public keys.
 - `containerd` disabled (user and system).
 - `upgradePackages: true` — apt upgrade on boot.
 - Provisioning (system): installs nodejs, npm, python3, pip, venv, git,
-  curl, ca-certificates, unzip from official Ubuntu signed repos only;
-  apt direct-first with host-proxy fallback.
+  curl, ca-certificates, unzip, iptables from official Ubuntu signed repos.
+  If a proxy is configured, apt waits for `/var/lib/nine-lima/proxy-ready`
+  and does not try the direct network.
 - Provisioning (user): installs `@opencode/cli` globally via npm (no version
   pin), creates `free-tts` venv + `edge-tts` symlink, self-verifies.
 
@@ -52,9 +57,11 @@ Current settings as of this writing:
 Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
 
 - **F-04 (High)**: guest can reach LAN neighbours via NAT (NIN-271).
-- **F-05 (High)**: `hostLoopback: true` opens guest→Mac-loopback,
-  guest→Mac-LAN-IP, and guest→guest lateral paths; required by the Clash
-  proxy (NIN-273), conflicts with isolation goals (NIN-264/267).
+- **F-05 (High)**: the audit found `hostLoopback: true`. NIN-273 removes
+  that as the standing design. Proxy mode uses an SSH reverse forward to
+  `127.0.0.1:18080` inside the guest plus an egress firewall that allows
+  only loopback. Direct mode does not add a LAN block. That remains
+  NIN-271. NIN-264 and NIN-267 stay the owners of the wider isolation work.
 - **F-08 (High)**: passwordless `sudo` for the guest user (NIN-268).
 - **F-11 (High)**: `opencode serve` reachable from host and every guest,
   password-only auth (NIN-275).
@@ -62,7 +69,7 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   mutable third-party URL with no SHA256 pin (NIN-279 + GAP).
 - **F-02/F-16 (Medium)**: template/deployed/instance three-way drift and
   guides contradicting actual posture (**GAP** — no issue owns these).
-- **F-06 (Medium)**: no guest firewall (NIN-264). **F-12 (Medium)**:
+- **F-06 (Medium)**: direct mode still has no general guest firewall (NIN-264). Proxy mode does install an egress firewall that allows only loopback. **F-12 (Medium)**:
   root-run unpinned npm/pip installs (NIN-268/275/279).
 - **F-09 (Low)**: patches flow but no CVE assurance (NIN-269).
 - **F-18 (Low)**: no monitoring/detection (**GAP**).

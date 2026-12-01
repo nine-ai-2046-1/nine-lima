@@ -5,32 +5,29 @@
 
 ---
 
-## 🌟 核心場景：雙 VM 互通與 Web/WebSocket 服務 (已實測驗證 ✅)
+## 核心場景：host proxy，以及點解唔再開 host loopback
 
-### 需求目標：
-- VM 1（`oc1`）運行 Server（監聽端口 **7001**）。
-- VM 2（`oc2`）運行 Server/Client（監聽端口 **7002**）。
-- **要求**：
-  1. Mac 主機可以連到 7001 同 7002。
-  2. VM 2 可以連到 VM 1 的 7001，VM 1 可以連到 VM 2 的 7002。
-  3. **極高安全防禦**：同一 WiFi 局域網（Intranet）及公網（Public Internet）**絕對連唔到**。
+`hostLoopback` 保持 `false`。guest 唔可以經 `host.lima.internal` 連去 Mac 嘅 `127.0.0.1`，亦唔好為咗 VM 互通改返 `true`。開咗之後，guest 會同時摸到 Mac 其他本機服務同其他 VM 轉發出去嘅端口。
 
-### 設定方式（已全自動部署）：
-在兩個 VM 的 `lima.yaml` 中配置：
-```yaml
-networkOpts:
-  hostLoopback: true   # 允許透過 host.lima.internal 在本機回環內互通
+要 guest 出站走 host proxy，用：
+
+```bash
+lima-cli start-vm <vm-name> --proxy <port>
 ```
 
-### 連線位址一覽表：
+`<port>` 係 host 上已經喺聽緊嘅 proxy，只綁 `127.0.0.1`。命令唔會探測其他端口，亦冇預設端口。端口唔啱或者冇人聽，VM 唔會啟動。
 
-| 連線方向 | 請求目標位址 | 協議 | 說明 |
-|---|---|---|---|
-| **Mac ➔ VM 1** | `http://127.0.0.1:7001` 或 `ws://127.0.0.1:7001` | HTTP / WebSocket | 直接連線，零 Proxy |
-| **Mac ➔ VM 2** | `http://127.0.0.1:7002` 或 `ws://127.0.0.1:7002` | HTTP / WebSocket | 直接連線，零 Proxy |
-| **VM 2 ➔ VM 1**| `http://host.lima.internal:7001` 或 `ws://host.lima.internal:7001` | HTTP / WebSocket | 經由本機內部通道直達 |
-| **VM 1 ➔ VM 2**| `http://host.lima.internal:7002` 或 `ws://host.lima.internal:7002` | HTTP / WebSocket | 經由本機內部通道直達 |
-| **外部 WiFi / LAN** | ❌ `http://<你的LAN_IP>:7001` 或 `7002` | 全部被拒絕 | 物理級防禦，綁定 `127.0.0.1` |
+冇 `--proxy` 就係直連，並清走舊 proxy 設定：
+
+```bash
+lima-cli start-vm <vm-name>
+```
+
+guest 裡面見到嘅 proxy 係 `http://127.0.0.1:18080`。呢個端口只喺 guest 本機，SSH 反向轉去你指定嘅 host 端口。proxy 本身繼續聽 `127.0.0.1`，唔使改去 `0.0.0.0`。
+
+直接 `limactl start` 唔會改呢個政策，亦唔會幫你開 tunnel。proxy 模式下 tunnel 未開，guest 出站會被 firewall 擋住，唔會偷偷改走直連。
+
+Mac 主機連去 guest 自己 publish、並且 Lima 轉發到 host `127.0.0.1` 嘅端口，仍然係 host 去 guest，唔經 `hostLoopback`。guest 去另一個 guest 嘅 `host.lima.internal` 路徑唔再提供。
 
 ---
 

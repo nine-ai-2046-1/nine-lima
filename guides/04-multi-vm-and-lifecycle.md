@@ -19,7 +19,7 @@ Lima 支援同時開啟多個虛擬機，每個 VM 擁有：
 ### 1. 使用現有加固配置建立第二個 VM
 只需指定一個新名稱：
 ```bash
-limactl start template:hardened --name=sandbox
+lima-cli start-vm sandbox
 ```
 該 VM 會完全隔離，喺 `sandbox` 裝嘅任何嘢絕唔會影響到 `hardened`。
 
@@ -27,10 +27,14 @@ limactl start template:hardened --name=sandbox
 可根據任務負載，喺啟動時動態指定資源參數：
 ```bash
 # 輕量級輔助 VM (2 核心，2GB RAM)
-limactl start template:hardened --name=worker --cpus=2 --memory=2GiB
+lima-cli create-vm worker --cpus 2 --memory 2GiB
 
 # 重量級編譯 VM (4 核心，8GB RAM)
-limactl start template:hardened --name=heavy-builder --cpus=4 --memory=8GiB
+lima-cli create-vm heavy-builder --cpus 4 --memory 8GiB
+
+# 之後再啟動。直連，或者只走你指定嘅 host proxy 端口：
+lima-cli start-vm worker
+lima-cli start-vm worker --proxy 8888
 ```
 
 ---
@@ -59,7 +63,7 @@ limactl shell oc2     # 進入 oc2
 當某個專案暫時唔用，停用該 VM 可即時將 RAM 完整釋放返畀 macOS：
 ```bash
 limactl stop sandbox       # 停止並釋放其記憶體
-limactl start sandbox      # 再次喚醒
+lima-cli start-vm sandbox  # 再次喚醒。唔好用 limactl start，佢唔會開 proxy tunnel
 ```
 
 ---
@@ -70,7 +74,7 @@ limactl start sandbox      # 再次喚醒
 
 ```bash
 # 1. 開啟臨時沙盒
-limactl start template:hardened --name=disposable-lab
+lima-cli create-vm disposable-lab --skip-tts-skill
 
 # 2. 進入內部隨意測試
 limactl shell disposable-lab

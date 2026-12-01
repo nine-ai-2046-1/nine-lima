@@ -7,12 +7,12 @@
 #
 # 或者手動：
 #   cp templates/hardened.yaml ~/.lima/_templates/hardened.yaml
-#   limactl start template:hardened --name=<vm-name> --timeout 30m
+#   lima-cli start-vm <vm-name>
 #
 # 本檔案會由 scripts/create-vm.sh 安裝到 ~/.lima/_templates/hardened.yaml
 # ==================================================================== #
 
-minimumLimaVersion: 2.0.0
+minimumLimaVersion: 2.3.0
 
 # 1. 基礎映像：官方 Canonical 雲映像，受官方簽名認證
 base:
@@ -24,11 +24,10 @@ vmType: vz
 # 3. 網絡隔離：停用外部網橋 (vmnet / socket_vmnet)，僅用戶模式 NAT 出站
 networks: []
 
+propagateProxyEnv: false
+
 networkOpts:
-  # 解鎖（對應指南 05「逐樣解鎖」場景）：允許 Guest 經 NAT 存取 Mac 主機
-  # 127.0.0.1 上嘅服務，例如本機 Clash 代理 (127.0.0.1:7890)。
-  # 代價：VM 內程式亦可連到 Mac 本地服務。要回復嚴格隔離改返 false 並重啟 VM。
-  hostLoopback: true
+  hostLoopback: false
 
 # 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀
 mounts:
@@ -57,40 +56,48 @@ provision:
       #!/bin/bash
       set -eux
       export DEBIAN_FRONTEND=noninteractive
-      # 策略：apt 直連優先（實測直連 archive.ubuntu.com 快而穩）；
-      # host 代理(Clash)對大量套件下載偶爾會返 502，故留作 fallback。
-      ORIG_HTTP_PROXY="${http_proxy:-}"
-      ORIG_HTTPS_PROXY="${https_proxy:-}"
-      ORIG_HTTP_PROXY_UP="${HTTP_PROXY:-}"
-      ORIG_HTTPS_PROXY_UP="${HTTPS_PROXY:-}"
-      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY || true
-      apt-get update -q
-      # 只從 Ubuntu 官方簽名源安裝（不使用 curl|bash 第三方腳本）
-      apt_install() {
-        apt-get install -y -q -o Acquire::Retries=10 \
-          nodejs npm \
-          python3 python3-pip python3-venv \
-          git curl ca-certificates unzip
-      }
-      ok=0
-      for i in 1 2 3; do
-        apt_install && { ok=1; break; }
-        echo "direct apt attempt $i failed, retrying in 10s..."
-        sleep 10
-      done
-      if [ "$ok" != 1 ]; then
-        echo "direct failed, falling back to host proxy"
-        export http_proxy="$ORIG_HTTP_PROXY" https_proxy="$ORIG_HTTPS_PROXY"
-        export HTTP_PROXY="$ORIG_HTTP_PROXY_UP" HTTPS_PROXY="$ORIG_HTTPS_PROXY_UP"
-        for i in 1 2 3; do
-          apt_install && { ok=1; break; }
-          echo "proxy apt attempt $i failed, retrying in 10s..."
-          sleep 10
+      if [ -n "${http_proxy:-}${https_proxy:-}" ]; then
+        ready=0
+        for _ in $(seq 1 180); do
+          if [ -f /var/lib/nine-lima/proxy-ready ]; then
+            ready=1
+            break
+          fi
+          sleep 1
         done
+        if [ "$ready" != 1 ]; then
+          echo "proxy path was not ready; refusing to use the direct network" >&2
+          exit 1
+        fi
       fi
-      [ "$ok" = 1 ]
-      # 關鍵工具缺一不可（fail fast）
+      apt-get update -q
+      apt-get install -y -q -o Acquire::Retries=10 \
+        nodejs npm \
+        python3 python3-pip python3-venv \
+        git curl ca-certificates unzip iptables
       command -v node && command -v npm && command -v python3
+
+  - mode: boot
+    script: |
+      #!/bin/bash
+      set -eu
+      if [ ! -x /usr/local/sbin/nine-lima-apply-proxy ] || [ ! -f /etc/nine-lima/mode ]; then
+        exit 0
+      fi
+      mode="$(cat /etc/nine-lima/mode)"
+      case "$mode" in
+        proxy)
+          url="$(cat /etc/nine-lima/proxy-url)"
+          NINE_LIMA_MODE=proxy NINE_LIMA_PROXY_URL="$url" /usr/local/sbin/nine-lima-apply-proxy /
+          ;;
+        direct)
+          NINE_LIMA_MODE=direct /usr/local/sbin/nine-lima-apply-proxy /
+          ;;
+        *)
+          echo "nine-lima: unknown proxy mode: $mode" >&2
+          exit 1
+          ;;
+      esac
 
   - mode: user
     script: |

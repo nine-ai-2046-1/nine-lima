@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # ====================================================================
 # lima-cli — 加固 Lima VM 一鍵開箱 CLI（nine-lima）
-# 用法: lima-cli setup | create-vm [name] | verify-vm [name] | version | help
+# 用法: lima-cli setup | create-vm [name] | start-vm [name] | verify-vm [name] | version | help
 #
 # 路徑規則：CLI 自己解析 assets（templates/scripts）位置，
 #           但一切預設值/工作目錄以「用家當時 CWD」為準，永不 cd 入安裝目錄。
 # ====================================================================
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # --- 解析自己嘅真實位置（跟 symlink） ---
 self="${BASH_SOURCE[0]}"
@@ -49,6 +49,8 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
 用法:
   lima-cli setup                       一次性：裝 Lima(免Admin+SHA256) + 部署 CLI/模板/guides/skills
   lima-cli create-vm [name] [flags]    建加固 VM（自動驗證）。name 預設 = 當前資料夾名
+  lima-cli start-vm [name] [--proxy PORT]
+                                   啟動 VM。有 --proxy 就只走該 host 端口；冇就直連
   lima-cli verify-vm [name]            14 項驗證（工具鏈/出站/唯讀掛載/posture）
   lima-cli version                     版本
   lima-cli help                        本說明
@@ -58,7 +60,12 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
   --memory SIZE      記憶體（例如 4GiB）
   --disk SIZE        磁碟 GiB（thin provisioning）
   --skip-tts-skill   唔安裝 free-tts skill
+  --proxy PORT       建立時一併指定 host proxy 端口（冇預設，唔會自動探測）
   --dry-run          只顯示會建咩，唔真係建
+
+start-vm:
+  用 start-vm 啟動。直接 limactl start 唔會改 proxy 政策，亦唔會開 tunnel。
+  --proxy PORT       guest 出站只走 127.0.0.1:PORT。端口無效或冇人聽就失敗，唔會 fallback。
 
 語義:
   * 所有指令喺「用家當時所在目錄」執行，預設值（VM 名）亦取自該目錄名
@@ -66,6 +73,8 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
 
 例子:
   cd ~/projects/my-app && lima-cli create-vm        # 建 VM 名 my-app
+  lima-cli start-vm my-app                          # 直連啟動
+  lima-cli start-vm my-app --proxy 8888             # 出站只走 host 127.0.0.1:8888
   lima-cli verify-vm my-app                         # 驗證
   limactl shell my-app                              # 進入 VM
 EOF
@@ -118,6 +127,11 @@ case "$cmd" in
       exit 0
     fi
     exec bash "$CLI_HOME/scripts/create-vm.sh" "$name" "$@"
+    ;;
+
+  start-vm)
+    export PATH="$HOME/.local/bin:$PATH"
+    exec bash "$CLI_HOME/scripts/start-vm.sh" "$@"
     ;;
 
   verify-vm)
