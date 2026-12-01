@@ -32,6 +32,6 @@
 
 ## 4. Close-out
 
-- [ ] 4.1 Post `[SUCCESS]` (or `[ERROR]`) comment on NIN-263 with summary.
-- [ ] 4.2 Set NIN-263 to ReadyForReview; archive the OpenSpec change after
-  reviewer acceptance.
+- [x] 4.1 Post `[SUCCESS]` (or `[ERROR]`) comment on NIN-263 with summary.
+- [x] 4.2 Set NIN-263 to ReadyForReview.
+- [ ] 4.3 Archive the OpenSpec change after reviewer acceptance.
