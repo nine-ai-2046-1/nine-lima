@@ -16,6 +16,7 @@ git clone https://github.com/nine-ai-2046-1/nine-lima.git && cd nine-lima
 # 之後喺任何 project 目錄：
 cd ~/projects/my-app
 lima-cli create-vm          # 建加固 VM「my-app」（opencode/python/node/edge-tts 齊晒）
+lima-cli start-vm           # 直連啟動。要走 host proxy：lima-cli start-vm --proxy 8888
 lima-cli verify-vm          # 14 項驗證
 limactl shell my-app        # 進入 VM
 ```
@@ -26,6 +27,8 @@ limactl shell my-app        # 進入 VM
 |---|---|
 | `lima-cli setup` | 一次性：裝 Lima + 部署 CLI/模板/guides/skills |
 | `lima-cli create-vm [name] [flags]` | 建加固 VM（自動 14 項驗證）；name 預設 = 當前資料夾名 |
+| `lima-cli start-vm [name] [--proxy PORT]` | 啟動 VM。有 `--proxy` 就只走 host `127.0.0.1:PORT`，冇就直連。唔會自動探測 proxy |
+| `start-vm [name] [--proxy PORT]` | 同上，安裝喺 `~/.local/bin` |
 | `lima-cli verify-vm [name]` | 驗證工具鏈 / 出站 / 唯讀掛載 / network posture |
 | `lima-cli create-vm --dry-run` | 預覽會建咩 |
 
@@ -51,7 +54,8 @@ limactl shell my-app        # 進入 VM
 
 | 檔案 | 用途 |
 |---|---|
-| `bin/lima-cli` | 統一 CLI entry（setup / create-vm / verify-vm） |
+| `bin/lima-cli` | 統一 CLI entry（setup / create-vm / start-vm / verify-vm） |
+| `bin/start-vm` | `lima-cli start-vm` 的短命令 |
 | `scripts/build-and-deploy.sh` | 一鍵部署全部組件到使用位置 |
 | `scripts/create-vm.sh` / `verify-vm.sh` / `install-lima.sh` | CLI 後端腳本 |
 | `templates/hardened.yaml` | 加固模板（vz、NAT、唯讀掛載 + provisioning） |

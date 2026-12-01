@@ -88,6 +88,7 @@ limactl shell tts-for-agent
   --memory SIZE      記憶體（例如 4GiB）
   --disk SIZE        磁碟 GiB（thin provisioning，實際佔用按需）
   --skip-tts-skill   唔安裝 free-tts skill
+  --proxy PORT       出站只走 host 127.0.0.1:PORT（冇預設，唔會自動探測）
 ```
 
 開箱完成時會自動跑 `verify-vm.sh`，全部 PASS 先算成功。
@@ -101,6 +102,7 @@ limactl shell tts-for-agent
 ```bash
 ./bin/lima-cli setup        # 一次性：裝 Lima + 部署 CLI/模板/guides/skills
 lima-cli create-vm          # 喺 project 目錄：建加固 VM（名 = folder 名）
+lima-cli start-vm           # 直連啟動。host proxy：lima-cli start-vm --proxy 8888
 lima-cli verify-vm          # 14 項驗證
 ```
 

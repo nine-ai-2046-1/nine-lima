@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "limactl $*" >>"${FAKE_LOG:?}"
+
+cmd="${1:-}"
+shift || true
+
+list_instances() {
+  local d name status
+  [[ -d "${LIMA_HOME:-}" ]] || return 0
+  for d in "$LIMA_HOME"/*; do
+    [[ -d "$d" && -f "$d/status" ]] || continue
+    name="$(basename "$d")"
+    status="$(cat "$d/status")"
+    if [[ "$*" == *Status* ]]; then
+      printf '%s %s\n' "$name" "$status"
+    elif [[ "$*" == *format* ]]; then
+      printf '%s\n' "$name"
+    else
+      printf '%s %s\n' "$name" "$status"
+    fi
+  done
+}
+
+write_yaml() {
+  local name="$1"
+  shift
+  local hl="false" prop="false" http="" https="" noproxy=""
+  local s
+  for s in "$@"; do
+    case "$s" in
+      *'hostLoopback = true'*) hl="true" ;;
+      *'hostLoopback = false'*) hl="false" ;;
+      *'propagateProxyEnv = false'*) prop="false" ;;
+      'del(.env.http_proxy)') http="" ;;
+      'del(.env.https_proxy)') https="" ;;
+      'del(.env.no_proxy)') noproxy="" ;;
+      .env.http_proxy\ =*) http="$(sed -n 's/.*"\([^"]*\)".*/\1/p' <<<"$s")" ;;
+      .env.https_proxy\ =*) https="$(sed -n 's/.*"\([^"]*\)".*/\1/p' <<<"$s")" ;;
+      .env.no_proxy\ =*) noproxy="$(sed -n 's/.*"\([^"]*\)".*/\1/p' <<<"$s")" ;;
+    esac
+  done
+  mkdir -p "$LIMA_HOME/$name"
+  {
+    echo "propagateProxyEnv: ${prop}"
+    echo "networkOpts:"
+    echo "  hostLoopback: ${hl}"
+    if [[ -n "$http" || -n "$https" || -n "$noproxy" ]]; then
+      echo "env:"
+      [[ -n "$http" ]] && echo "  http_proxy: ${http}"
+      [[ -n "$https" ]] && echo "  https_proxy: ${https}"
+      [[ -n "$noproxy" ]] && echo "  no_proxy: ${noproxy}"
+    fi
+  } >"$LIMA_HOME/$name/lima.yaml"
+  cat >"$LIMA_HOME/$name/ssh.config" <<EOF
+Host lima-${name}
+  HostName 127.0.0.1
+  User lima
+EOF
+}
+
+case "$cmd" in
+  --version|-v)
+    echo "limactl version fake"
+    ;;
+  template)
+    exit 0
+    ;;
+  list)
+    list_instances "$*"
+    ;;
+  stop)
+    mkdir -p "$LIMA_HOME/$1"
+    echo Stopped >"$LIMA_HOME/$1/status"
+    ;;
+  shell)
+    name="$1"
+    remote="${*: -1}"
+    guest="${FAKE_GUEST_ROOT:-}"
+    if [[ "$remote" == *'cat /etc/nine-lima/mode'* ]]; then
+      cat "$guest/etc/nine-lima/mode"
+      exit 0
+    fi
+    if [[ "$remote" == *'echo $http_proxy'* ]]; then
+      awk '$1 == "http_proxy:" { print $2; exit }' "$LIMA_HOME/$name/lima.yaml"
+      exit 0
+    fi
+    if [[ "$remote" == *99nine-lima-proxy* ]]; then
+      [[ -f "$guest/etc/apt/apt.conf.d/99nine-lima-proxy" && -f "$guest/var/lib/nine-lima/proxy-ready" ]]
+      exit $?
+    fi
+    if [[ "$remote" == *'echo evil'* ]]; then
+      exit 1
+    fi
+    if [[ "$remote" == *'echo probe'* ]]; then
+      echo probe
+      exit 0
+    fi
+    if [[ "$remote" == *'test -f'* ]]; then
+      exit 1
+    fi
+    if [[ "$remote" == *http_code* ]]; then
+      echo 200
+      exit 0
+    fi
+    case "$remote" in
+      'node -v') echo v20.0.0 ;;
+      'npm -v') echo 10.0.0 ;;
+      'npx -v') echo 10.0.0 ;;
+      'python3 --version') echo 'Python 3.12.0' ;;
+      'python3 -m pip --version | cut -d, -f1') echo 'pip 24.0' ;;
+      'opencode --version') echo 1.0.0 ;;
+      'edge-tts --version') echo 1.0.0 ;;
+      'git --version') echo 'git version 2.0.0' ;;
+      *) echo ok ;;
+    esac
+    ;;
+  start)
+    name=""
+    sets=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        template:hardened|--yes) shift ;;
+        --name=*) name="${1#--name=}"; shift ;;
+        --timeout) shift 2 ;;
+        --cpus|--memory|--disk) shift 2 ;;
+        --set) sets+=("$2"); shift 2 ;;
+        *)
+          [[ -n "$name" ]] || name="$1"
+          shift
+          ;;
+      esac
+    done
+    [[ -n "$name" ]] || { echo "fake limactl: start needs a name" >&2; exit 1; }
+    if [[ "${FAKE_LIMA_REJECT_HOST_LOOPBACK:-}" == 1 ]]; then
+      for s in "${sets[@]}"; do
+        if [[ "$s" == *'hostLoopback = false'* ]]; then
+          echo "networkOpts.hostLoopback: false is only supported with vmType: vz" >&2
+          exit 1
+        fi
+      done
+    fi
+    write_yaml "$name" "${sets[@]}"
+    if [[ "${FAKE_LIMA_HOLD_START:-}" == 1 ]]; then
+      marker="${FAKE_GUEST_ROOT:?}/var/lib/nine-lima/proxy-ready"
+      found=0
+      for _ in $(seq 1 200); do
+        if [[ -f "$marker" ]]; then
+          found=1
+          break
+        fi
+        sleep 0.05
+      done
+      if [[ "$found" != 1 ]]; then
+        echo "provision gave up waiting for the proxy path" >&2
+        exit 1
+      fi
+      echo "hold-released" >>"$FAKE_LOG"
+    fi
+    echo Running >"$LIMA_HOME/$name/status"
+    ;;
+  *)
+    echo "fake limactl: unknown command: $cmd" >&2
+    exit 1
+    ;;
+esac

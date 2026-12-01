@@ -58,3 +58,40 @@ are already inside sibling scope); dropping gaps 4/5 silently (rejected:
 audit must keep them visible as residual risk).
 
 **Related:** NIN-263, NIN-279, NIN-269, NIN-260.
+
+## D-004 — 2026-12-01 — start-vm is the only proxy switch
+
+**Decision:** `lima-cli start-vm [name] [--proxy PORT]` (and the `start-vm`
+wrapper) is the way to start these VMs. `--proxy PORT` is optional. The
+guest then sends outbound traffic through the proxy already listening on
+the host's `127.0.0.1:PORT`. The guest sees `http://127.0.0.1:18080`, and
+SSH reverse-forwards that guest port to the host port. `hostLoopback`
+stays `false`. While proxy mode is on, a guest egress firewall accepts
+only loopback, so apt, npm, curl, and a process that ignores the proxy
+variables cannot open a direct socket. Without `--proxy`, start-vm removes
+that firewall and the proxy files. Nothing probes port 7890 or any other
+port. `propagateProxyEnv` is false, so a host `http_proxy` is not copied
+in. `limactl start` does not change this policy and does not open the tunnel.
+
+If Lima rejects `hostLoopback: false` (qemu, not vz), start-vm records
+that once, starts with `hostLoopback: true`, and still installs the guest
+firewall. It does not retry `false` on every later start.
+
+**Rationale:** The old template set `hostLoopback: true` so a guest could
+reach a Clash proxy on `127.0.0.1:7890`. That also opened the host's other
+loopback ports. Provisioning tried the direct network first. Both conflict
+with "the flag is the only switch" and with isolation.
+
+**Alternatives rejected:** Keep `hostLoopback: true` and firewall nothing
+(rejected: lateral access). Auto-detect a proxy on 7890 (rejected: Nine
+withdrew that design). Expose the proxy on `0.0.0.0` or the LAN (rejected:
+the proxy must stay on localhost). A gvproxy expose on the shared user-v2
+gateway (rejected: every guest would see it, and vz does not use that
+shared daemon for this knob).
+
+**Coordination:** Direct-mode LAN blocking stays with NIN-271. This change
+does not add that firewall when `--proxy` is omitted. NIN-264 and NIN-267
+keep the rest of the isolation work. The only new guest-to-host path is
+the one reverse-forwarded port.
+
+**Related:** NIN-291, NIN-273, NIN-264, NIN-267, NIN-271.

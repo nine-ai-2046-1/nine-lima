@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "ssh $*" >>"${FAKE_LOG:?}"
+joined="$*"
+guest="${FAKE_GUEST_ROOT:?}"
+
+if [[ "$joined" == *" true" ]]; then
+  exit 0
+fi
+
+if [[ "$joined" == *tee* ]]; then
+  dest="$guest/usr/local/sbin/nine-lima-apply-proxy"
+  mkdir -p "$(dirname "$dest")"
+  cat >"$dest"
+  chmod 755 "$dest"
+  exit 0
+fi
+
+if [[ "$joined" == *NINE_LIMA_MODE* ]]; then
+  mode="$(sed -n 's/.*NINE_LIMA_MODE=\([^ ]*\).*/\1/p' <<<"$joined")"
+  url="$(sed -n 's/.*NINE_LIMA_PROXY_URL=\([^ ]*\).*/\1/p' <<<"$joined")"
+  port="$(sed -n 's/.*NINE_LIMA_GUEST_PORT=\([^ ]*\).*/\1/p' <<<"$joined")"
+  NINE_LIMA_MODE="$mode" \
+    NINE_LIMA_PROXY_URL="$url" \
+    NINE_LIMA_GUEST_PORT="$port" \
+    NINE_LIMA_SKIP_FIREWALL=1 \
+    bash "$guest/usr/local/sbin/nine-lima-apply-proxy" "$guest"
+  exit $?
+fi
+
+if [[ "$joined" == *" -N "* ]]; then
+  mkdir -p "$guest"
+  printf '%s\n' "$joined" >"$guest/tunnel.cmd"
+  sleep 300
+  exit 0
+fi
+
+exit 0
