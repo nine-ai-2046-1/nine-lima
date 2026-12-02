@@ -22,9 +22,10 @@ installs the toolchain, and verifies the result.
 
 | Path | Role |
 |---|---|
-| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `verify-vm`, `proxy` |
+| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `proxy` |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
 | `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy (ensure + guest converge + sync-env), optional free-tts skill, runs verification |
+| `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT` (same contract as create-vm: 1-65535, 7891 reserved, no default, no auto-detect; invalid → error before any side effect); VM missing → clear error pointing at create-vm |
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
@@ -45,7 +46,7 @@ Current settings as of this writing:
   (NIN-273): guest `127.0.0.1:<port>` (loopback-only listener) → dedicated
   `ssh -R` → host filtering relay `127.0.0.1:7891` (SSRF fence: public
   targets only) → Clash `127.0.0.1:<port>`. `<port>` comes ONLY from
-  `create-vm --proxy <port>` (1-65535, no default, **no auto-detect** —
+  `create-vm/start-vm --proxy <port>` (1-65535, no default, **no auto-detect** —
   Decision 2026-12-02); without the flag the marker is `absent` (direct).
   `propagateProxyEnv: false`,
   `portForwards: [{guestPort:<port>, ignore:true}]` (rendered per flag;

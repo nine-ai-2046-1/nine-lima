@@ -59,6 +59,9 @@ guest curl → 127.0.0.1:<port> (guest loopback, ssh -R 隧道)
 - `create-vm <名> --proxy <port>`（1-65535，**冇預設值、唔 auto-detect**
   — Decision 2026-12-02）：全部出站自動經此路，斷咗
   **大聲 fail 唔會靜默直連**（anti-leak）。
+- `start-vm <名> --proxy <port>` (NIN-291): the documented way to START an
+  existing VM — same flag contract; without the flag it starts with direct
+  network and clears any stale guest proxy config (tunnel + relay torn down).
 - 唔傳 `--proxy`（absent）：直連，零 proxy env 殘留。
 - 狀態/修復：`lima-cli proxy status|ensure|sync-env <名>`。
 

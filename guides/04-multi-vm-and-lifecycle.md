@@ -58,8 +58,10 @@ limactl shell oc2     # 進入 oc2
 ### 3. 個別停止與啟動（釋放 RAM）
 當某個專案暫時唔用，停用該 VM 可即時將 RAM 完整釋放返畀 macOS：
 ```bash
-limactl stop sandbox       # 停止並釋放其記憶體
-limactl start sandbox      # 再次喚醒
+limactl stop sandbox         # 停止並釋放其記憶體
+lima-cli start-vm sandbox    # wake it again — the documented start command (NIN-291),
+                             # no limactl to remember; add --proxy <port> to (re)apply
+                             # the host-proxy path, omit it for direct network
 ```
 
 ---

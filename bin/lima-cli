@@ -49,6 +49,9 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
 用法:
   lima-cli setup                       一次性：裝 Lima(免Admin+SHA256) + 部署 CLI/模板/guides/skills
   lima-cli create-vm [name] [flags]    建加固 VM（自動驗證）。name 預設 = 當前資料夾名
+  lima-cli start-vm [name] [--proxy PORT]  Start an existing VM (NIN-291: wraps
+                     limactl start + the nine-lima start steps — marker write →
+                     ensure → guest converge → sync-env). name defaults to the folder name
   lima-cli verify-vm [name]            14 項驗證（工具鏈/出站/唯讀掛載/posture/proxy 窄路）
   lima-cli proxy [cmd] [name]          NIN-273 proxy 窄路管理（host 側）
   lima-cli version                     版本
@@ -62,6 +65,12 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
                      唔 auto-detect — Decision 2026-12-02）；唔傳 = direct
   --skip-tts-skill   唔安裝 free-tts skill
   --dry-run          只顯示會建咩，唔真係建
+
+start-vm flags (passed to scripts/start-vm.sh; only starts EXISTING VMs):
+  --proxy PORT       same contract as create-vm --proxy: integer 1-65535, 7891
+                     reserved for the SSRF relay, no default, no auto-detect
+                     (Decision 2026-12-02); omit = direct network + stale guest
+                     proxy config cleared
 
 proxy 子指令（scripts/proxy.sh）:
   lima-cli proxy status [name]   狀態報告（present: host/relay/tunnel/guest probe）
@@ -77,6 +86,8 @@ proxy 子指令（scripts/proxy.sh）:
 例子:
   cd ~/projects/my-app && lima-cli create-vm        # 建 VM 名 my-app
   lima-cli verify-vm my-app                         # 驗證
+  lima-cli start-vm my-app --proxy 9999             # start + all outbound via host port 9999
+  lima-cli start-vm my-app                          # start + direct network
   limactl shell my-app                              # 進入 VM
 EOF
 }
@@ -128,6 +139,18 @@ case "$cmd" in
       exit 0
     fi
     exec bash "$CLI_HOME/scripts/create-vm.sh" "$name" "$@"
+    ;;
+
+  start-vm)
+    # NIN-291: start an existing VM without the user typing limactl
+    export PATH="$HOME/.local/bin:$PATH"
+    if [ $# -gt 0 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+      exec bash "$CLI_HOME/scripts/start-vm.sh" --help
+    fi
+    name=""
+    if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then name="$1"; shift; fi
+    [ -n "$name" ] || name="$(default_vm_name)"
+    exec bash "$CLI_HOME/scripts/start-vm.sh" "$name" "$@"
     ;;
 
   verify-vm)

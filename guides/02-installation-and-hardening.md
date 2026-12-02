@@ -105,10 +105,23 @@ provision:
       apt-get install -y -q nodejs npm ca-certificates
 ```
 
-### 啟動加固 VM：
+### 啟動加固 VM（NIN-291：用 `start-vm`，唔使記 limactl）
 ```bash
-limactl start template:hardened --name=hardened --progress
+# 首次建立（create-vm：安裝模板 → 建立/啟動 → 驗證）
+lima-cli create-vm <name> [--proxy <port>]
+
+# 之後每次啟動已存在嘅 VM — 文件記載嘅標準啟動方式（Decision NIN-291 #4）
+lima-cli start-vm <name> [--proxy <port>]
 ```
+
+> `--proxy <port>` (integer 1–65535, **no default, never auto-detected** —
+> Decision 2026-12-02): all guest outbound goes through that host port via
+> the NIN-273 narrow path; omit it for direct network, and any stale guest
+> proxy config is cleared. An invalid port fails with a clear error BEFORE
+> any side effect (never half-configured).
+> `start-vm` only starts EXISTING VMs; create new ones with `create-vm`.
+> A bare `limactl start` bypasses marker management (see the D-004 residual
+> in decisions.md) and is NOT the supported way to start these VMs.
 
 ---
 

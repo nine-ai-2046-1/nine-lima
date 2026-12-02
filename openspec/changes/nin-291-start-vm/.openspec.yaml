@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-02
+goal: "start-vm starts an existing VM with an explicit --proxy port (or clean
+  direct network), proven on a real VM: idempotent, no auto-detect, invalid
+  ports fail before any side effect"

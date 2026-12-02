@@ -78,6 +78,7 @@ limactl shell tts-for-agent
 | `templates/hardened.yaml` | 加固模板：vz 驅動、純 NAT 出站、唯讀 `~/lima-shared` 掛載、SSH 加固、containerd 關閉，並附 system/user provisioning 裝齊 Node.js/npm、Python3/pip、opencode、edge-tts |
 | `scripts/install-lima.sh` | 免 Admin 安裝 Lima 到 `~/.local`（官方 tarball + SHA256SUMS 校驗，按指南 02） |
 | `scripts/create-vm.sh` | 一鍵開箱：安裝模板 → 建立/啟動 VM → 裝 free-tts skill → 自動跑驗證 |
+| `scripts/start-vm.sh` | NIN-291: start an existing VM (wraps `limactl start` + marker → ensure → guest converge → sync-env), optional `--proxy PORT` |
 | `scripts/verify-vm.sh` | 驗證工具鏈、出站網絡、唯讀掛載邊界、network posture |
 
 ### create-vm.sh 選項
@@ -101,6 +102,7 @@ limactl shell tts-for-agent
 ```bash
 ./bin/lima-cli setup        # 一次性：裝 Lima + 部署 CLI/模板/guides/skills
 lima-cli create-vm          # 喺 project 目錄：建加固 VM（名 = folder 名）
+lima-cli start-vm           # start an existing VM (add --proxy <port> for the host-proxy path)
 lima-cli verify-vm          # 14 項驗證
 ```
 

@@ -1,6 +1,6 @@
 ---
 name: lima-cli
-description: Use when the user wants to create, set up, verify or troubleshoot a hardened Lima VM — triggers like "create a VM", "hardened lima", "lima vm", "start a vm for opencode/python/node", "verify the vm", "開 VM", "建 VM", "開箱 VM", "lima-cli". One-shot bootstrap wrapping: lima-cli setup | create-vm | verify-vm.
+description: Use when the user wants to create, set up, start, verify or troubleshoot a hardened Lima VM — triggers like "create a VM", "hardened lima", "lima vm", "start a vm for opencode/python/node", "verify the vm", "開 VM", "建 VM", "開箱 VM", "lima-cli". One-shot bootstrap wrapping: lima-cli setup | create-vm | start-vm | verify-vm.
 ---
 
 # lima-cli — 加固 Lima VM 一鍵開箱
@@ -19,6 +19,7 @@ description: Use when the user wants to create, set up, verify or troubleshoot a
 |---|---|
 | `lima-cli setup` | 一次性：裝 Lima（免 Admin + SHA256 校驗）+ 部署 CLI / 模板 / guides / skills |
 | `lima-cli create-vm [name] [flags]` | 建加固 VM（建完自動跑 14 項驗證） |
+| `lima-cli start-vm [name] [--proxy PORT]` | Start an existing VM (NIN-291): wraps `limactl start` + marker → ensure → guest converge → sync-env; `--proxy` = host-proxy port (1-65535, no default, no auto-detect), omit = direct network |
 | `lima-cli verify-vm [name]` | 14 項驗證：工具鏈、出站網絡、唯讀掛載、network posture |
 | `lima-cli create-vm --dry-run` | 預覽會建咩（唔真係建） |
 
@@ -30,19 +31,20 @@ description: Use when the user wants to create, set up, verify or troubleshoot a
 1. 唔確定裝好未 / 新機器 → `lima-cli setup`
 2. 由用家 project 目錄跑 `lima-cli create-vm [名]`（首次約 7 分鐘）
 3. 完成會自動跑 verify — **全 PASS 先好告知用家成功**；有 FAIL 就按輸出排查
-4. 之後用家入 VM：`export PATH="$HOME/.local/bin:$PATH" && limactl shell <名>`
+4. 之後每次啟動已存在 VM → `lima-cli start-vm [名] [--proxy <port>]`（NIN-291，唔使記 limactl）
+5. 之後用家入 VM：`export PATH="$HOME/.local/bin:$PATH" && limactl shell <名>`
 
 ## 安全原則（nine-lima 指南）
 
 - 預設全封鎖：`vmType: vz`、純 NAT 出站、唯讀 `~/lima-shared` 掛載、SSH 加固、containerd 全關
 - 現行模板 `hostLoopback: false` + Clash 窄路 proxy（guest → ssh -R 隧道 → 過濾 relay → host Clash，NIN-273）；guest 碰唔到 host loopback、LAN 全封（指南 05）
-- Guest 出站：`create-vm --proxy <port>`（1-65535，冇預設值、唔 auto-detect）
+- Guest 出站：`create-vm --proxy <port>` / `start-vm --proxy <port>`（1-65535，冇預設值、唔 auto-detect）
   → marker=present 全部經窄路 proxy；唔傳 flag → absent 直連；狀態用
   `lima-cli proxy status` 睇、壞咗用 `lima-cli proxy ensure` 修
 - **唔好擅自**加 writable mount、開 port forward、改 network 設定；有需要按指南 05「逐樣解鎖」
 
 ## Troubleshooting
 
-- VM 狀態：`limactl list`；停止/啟動/刪除：`limactl stop|start|delete <名>`
+- VM 狀態：`limactl list`；停止/刪除：`limactl stop|delete <名>`；啟動：`lima-cli start-vm <名> [--proxy <port>]`
 - Guest 內：`cloud-init status`、`sudo tail -50 /var/log/cloud-init-output.log`
 - 指南全套：`~/lima-shared/nine-lima/guides/`（Mac 同 VM 入面都見到，唯讀），由 `toc.md` 開始
