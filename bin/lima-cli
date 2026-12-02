@@ -49,7 +49,8 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
 用法:
   lima-cli setup                       一次性：裝 Lima(免Admin+SHA256) + 部署 CLI/模板/guides/skills
   lima-cli create-vm [name] [flags]    建加固 VM（自動驗證）。name 預設 = 當前資料夾名
-  lima-cli verify-vm [name]            14 項驗證（工具鏈/出站/唯讀掛載/posture）
+  lima-cli verify-vm [name]            14 項驗證（工具鏈/出站/唯讀掛載/posture/proxy 窄路）
+  lima-cli proxy [cmd] [name]          NIN-273 proxy 窄路管理（host 側）
   lima-cli version                     版本
   lima-cli help                        本說明
 
@@ -59,6 +60,13 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
   --disk SIZE        磁碟 GiB（thin provisioning）
   --skip-tts-skill   唔安裝 free-tts skill
   --dry-run          只顯示會建咩，唔真係建
+
+proxy 子指令（scripts/proxy.sh）:
+  lima-cli proxy status [name]   四級狀態：host Clash / relay / tunnel / guest probe
+  lima-cli proxy ensure [name]   按 marker 修復/建立 relay+隧道（除錯必用）
+  lima-cli proxy detect          探測 host Clash 寫 marker（create-vm 自動做）
+  lima-cli proxy stop [name]     結束隧道
+  lima-cli proxy sync-env [name] 收斂 env 載體到 marker（bounce stale mux）
 
 語義:
   * 所有指令喺「用家當時所在目錄」執行，預設值（VM 名）亦取自該目錄名
@@ -126,6 +134,28 @@ case "$cmd" in
     if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then name="$1"; shift; fi
     [ -n "$name" ] || name="$(default_vm_name)"
     exec bash "$CLI_HOME/scripts/verify-vm.sh" "$name" "$@"
+    ;;
+
+  proxy)
+    # NIN-273: host-side proxy narrow-path management (scripts/proxy.sh)
+    export PATH="$HOME/.local/bin:$PATH"
+    sub="${1:-status}"
+    [ $# -gt 0 ] && shift || true
+    case "$sub" in
+      detect)
+        exec bash "$CLI_HOME/scripts/proxy.sh" detect
+        ;;
+      status|ensure|stop|sync-env)
+        name=""
+        if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then name="$1"; shift; fi
+        [ -n "$name" ] || name="$(default_vm_name)"
+        exec bash "$CLI_HOME/scripts/proxy.sh" "$sub" "$name"
+        ;;
+      *)
+        echo "lima-cli proxy: 未知子指令: $sub（status|ensure|detect|stop|sync-env）" >&2
+        exit 1
+        ;;
+    esac
     ;;
 
   version|--version|-v)

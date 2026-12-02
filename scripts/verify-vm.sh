@@ -11,6 +11,7 @@ if [ -z "$VM" ]; then
   exit 1
 fi
 export PATH="$HOME/.local/bin:$PATH"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PASS=0; FAIL=0
 ok()  { echo "  ✅ PASS: $1"; PASS=$((PASS+1)); }
@@ -96,6 +97,145 @@ case "$HL" in
   false) echo "  ℹ️  hostLoopback: false（嚴格隔離：guest 碰唔到 Mac loopback，指南 01）" ;;
   *)     echo "  ℹ️  hostLoopback: 未設定" ;;
 esac
+
+echo
+echo "═══ 6. Proxy narrow path (NIN-273) ═══"
+PROXY_SH="$SCRIPT_DIR/proxy.sh"
+PROXY_MARKER="$HOME/lima-shared/.proxy-state"
+GUEST_PROXY_URL="http://127.0.0.1:7890"
+
+# 6.1 posture：只有新模板（hostLoopback: false）先至有窄路，舊模板 VM 跳過
+if grep -qE '^[[:space:]]*hostLoopback:[[:space:]]*false' "$HOME/.lima/$VM/lima.yaml" 2>/dev/null; then
+  ok "posture: hostLoopback: false (NIN-273 template)"
+  NEW_TMPL=1
+else
+  echo "  ⚪ SKIP: 舊模板 VM（hostLoopback 唔係 false）— proxy path/金絲雀檢查跳過（recreate 先有窄路）"
+  NEW_TMPL=0
+fi
+
+if [ "$NEW_TMPL" = 1 ]; then
+  # 6.2 marker
+  MSTATE="missing"
+  [ -f "$PROXY_MARKER" ] && MSTATE="$(head -1 "$PROXY_MARKER")"
+  case "$MSTATE" in
+    present|absent) ok "marker: $MSTATE" ;;
+    *) bad "marker missing: $PROXY_MARKER (host 要先跑 proxy.sh detect)" ;;
+  esac
+
+  # 6.3 四級路徑狀態（host Clash / relay / tunnel / guest data probe）
+  if bash "$PROXY_SH" status "$VM" >/dev/null 2>&1; then
+    ok "proxy path: host+relay+tunnel+guest data probe all functional"
+  else
+    bad "proxy path incomplete（詳情: scripts/proxy.sh status $VM）"
+    bash "$PROXY_SH" status "$VM" || true
+  fi
+
+  # 6.4 guest 配置狀態（present 必須有 / absent 必須清）
+  check_guest_cfg() { # $1=file $2=label $3=present_need (yes|no)
+    local need="$3"
+    if limactl shell "$VM" -- test -f "$1" >/dev/null 2>&1; then
+      if [ "$need" = yes ]; then ok "$2 present"; else bad "$2 stale (marker=absent 應已移除)"; fi
+    else
+      if [ "$need" = yes ]; then bad "$2 missing"; else ok "$2 absent"; fi
+    fi
+  }
+  check_env_block() { # $1=present_need
+    if limactl shell "$VM" -- grep -q NIN273-PROXY-START /etc/environment >/dev/null 2>&1; then
+      if [ "$1" = yes ]; then ok "/etc/environment proxy block present"; else bad "/etc/environment proxy block stale"; fi
+    else
+      if [ "$1" = yes ]; then bad "/etc/environment proxy block missing"; else ok "/etc/environment proxy block absent"; fi
+    fi
+  }
+  case "$MSTATE" in
+    present)
+      check_guest_cfg /etc/apt/apt.conf.d/99-nine-lima-proxy "apt proxy config" yes
+      check_guest_cfg /etc/profile.d/99-nine-lima-proxy.sh "profile.d proxy env" yes
+      check_env_block yes
+      ;;
+    absent)
+      check_guest_cfg /etc/apt/apt.conf.d/99-nine-lima-proxy "apt proxy config" no
+      check_guest_cfg /etc/profile.d/99-nine-lima-proxy.sh "profile.d proxy env" no
+      check_env_block no
+      # direct outbound must work with no stale env
+      dcode="$(run 'curl -s -o /dev/null -m 8 -w "%{http_code}" http://example.com/')"
+      if [ "$dcode" = "200" ]; then ok "direct outbound: 200"; else bad "direct outbound failed (http_code=$dcode)"; fi
+      ;;
+  esac
+
+  # 6.5 env 載體（sync-env 收斂對象）：limactl shell session env 同
+  #     systemd user manager 都必須 match marker —— stale 會令 limactl shell
+  #     追住死 proxy（proof run #2 實證）。
+  sess_env="$(run 'printf %s "${http_proxy:-}"')"
+  if [ "$MSTATE" = "present" ]; then
+    if [ "$sess_env" = "$GUEST_PROXY_URL" ]; then ok "session env: limactl shell sees proxy"; else bad "session env stale: '$sess_env' (want $GUEST_PROXY_URL) — run: lima-cli proxy sync-env $VM"; fi
+  else
+    if [ -z "$sess_env" ]; then ok "session env: no proxy vars in limactl shell"; else bad "session env stale: '$sess_env' — run: lima-cli proxy sync-env $VM"; fi
+  fi
+  um_count="$(run 'systemctl --user show-environment | grep -ci "proxy=" || true')"
+  if [ "$MSTATE" = "present" ]; then
+    if [ "$um_count" -ge 1 ] 2>/dev/null; then ok "user manager env: $um_count proxy vars"; else bad "user manager env missing proxy — run: lima-cli proxy sync-env $VM"; fi
+  else
+    if [ "$um_count" = "0" ]; then ok "user manager env: clean"; else bad "user manager env: $um_count stale proxy vars — run: lima-cli proxy sync-env $VM"; fi
+  fi
+
+  # 6.5 隔離金絲雀（acceptance：窄路唔可以令 guest 連到其他 host loopback /
+  #      host LAN 服務；proxy 唔可以喺 LAN 面）
+  SSH_PORT="$(limactl list --format '{{.Name}} {{.SSHLocalPort}}' 2>/dev/null | awk -v n="$VM" '$1==n {print $2}')"
+  # 金絲雀 A：gateway 路徑必須封死（host.lima.internal:SSH_PORT 係一個真
+  # host loopback 服務——舊模板會返 SSH banner，新模板必須000）。
+  # 注意：curl -w '%{http_code}' 失敗時本身已輸出000，唔可以再 || echo000
+  # （會拼成 "000000"）；輸出為空 = probe 本身冇跑到，當 FAIL 處理。
+  if [ -n "$SSH_PORT" ] && [ "$SSH_PORT" != "0" ]; then
+    acode="$(limactl shell "$VM" -- env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+      curl -s -o /dev/null -m 3 -w '%{http_code}' "http://host.lima.internal:${SSH_PORT}/" 2>/dev/null || true)"
+    if [ -z "$acode" ]; then
+      bad "canary A: probe could not run (limactl shell failed)"
+    elif [ "$acode" = "000" ]; then
+      ok "canary A: gateway path blocked (host.lima.internal:$SSH_PORT → 000)"
+    else
+      bad "canary A: gateway path OPEN — got $acode (hostLoopback 泄漏？)"
+    fi
+
+    # 金絲雀 B：SSRF fence —— 強制經 proxy 打 host loopback 服務，
+    # relay 必須403；如果返 SSH banner = fence 穿咗（pivot 到咗 host）
+    if [ "$MSTATE" = "present" ]; then
+      fout="$(limactl shell "$VM" -- curl -s -m 5 --noproxy "" -x "$GUEST_PROXY_URL" \
+        "http://127.0.0.1:${SSH_PORT}/" 2>/dev/null || true)"
+      if printf '%s' "$fout" | grep -q "403" && ! printf '%s' "$fout" | grep -q "SSH-2.0"; then
+        ok "canary B: SSRF fence rejects proxy pivot to host loopback (403)"
+      else
+        bad "canary B: SSRF fence FAILED — pivot reached host service: $(printf '%s' "$fout" | head -c 60)"
+      fi
+    fi
+  else
+    bad "canary A/B: 唔到 $VM 嘅 SSH forward port"
+  fi
+
+  # 金絲雀 C：proxy 唔可以喺 LAN 面（host LAN IP:7890 必須 refused +
+  # host 端7890/7891必須只綁127.0.0.1）
+  LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
+  if [ -n "$LAN_IP" ]; then
+    lcode="$(limactl shell "$VM" -- env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+      curl -s -o /dev/null -m 3 -w '%{http_code}' "http://${LAN_IP}:7890/" 2>/dev/null || true)"
+    if [ -z "$lcode" ]; then
+      bad "canary C: probe could not run (limactl shell failed)"
+    elif [ "$lcode" = "000" ]; then
+      ok "canary C: Clash not reachable via host LAN IP ($LAN_IP:7890 → 000)"
+    else
+      bad "canary C: Clash reachable via LAN IP (http_code=$lcode)"
+    fi
+    for port in 7890 7891; do
+      nonloop="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $9 !~ /127\.0\.0\.1/ {print $9}')"
+      if [ -z "$nonloop" ]; then
+        ok "bind check: $port loopback-only"
+      else
+        bad "bind check: $port bound non-loopback: $nonloop"
+      fi
+    done
+  else
+    echo "  ⚪ SKIP: host 冇 en0 LAN IP — 金絲雀 C 跳過"
+  fi
+fi
 
 echo
 echo "════════════════════════════════"

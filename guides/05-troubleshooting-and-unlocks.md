@@ -5,7 +5,19 @@
 
 ---
 
-## 🌟 核心場景：雙 VM 互通與 Web/WebSocket 服務 (已實測驗證 ✅)
+## ⛔ 核心場景：雙 VM 互通與 Web/WebSocket 服務（已移除 — 隔離優先）
+
+> **Decision 5（NIN-273）：`hostLoopback` 統一 `false`，本場景作廢。**
+> 原設計用 `hostLoopback: true` 令兩 VM 經 `host.lima.internal` 互通，但
+> 這會同時打開 guest → host loopback 全部端口嘅通道（審計 F-05），與
+> 「預設全封鎖」方針衝突 — **隔離優先**。新模板已實測：guest 連
+> `host.lima.internal:<port>` 一律000（verify canary A）。
+>
+> 需要 VM 互聯時嘅替代方向（未實作，有需要先立 issue）：guest↔guest
+> 直連要用顯式 port forward 或共享掛載，唔好為此重開 hostLoopback。
+
+<details>
+<summary>舊記錄（hostLoopback: true 時代，僅供參考）</summary>
 
 ### 需求目標：
 - VM 1（`oc1`）運行 Server（監聽端口 **7001**）。
@@ -15,14 +27,14 @@
   2. VM 2 可以連到 VM 1 的 7001，VM 1 可以連到 VM 2 的 7002。
   3. **極高安全防禦**：同一 WiFi 局域網（Intranet）及公網（Public Internet）**絕對連唔到**。
 
-### 設定方式（已全自動部署）：
+### 設定方式（已作廢 — 舊模板先至有）：
 在兩個 VM 的 `lima.yaml` 中配置：
 ```yaml
 networkOpts:
-  hostLoopback: true   # 允許透過 host.lima.internal 在本機回環內互通
+  hostLoopback: true   # ⚠️ 新模板禁用：會連帶開放 guest→host loopback
 ```
 
-### 連線位址一覽表：
+### 連線位址一覽表（舊）：
 
 | 連線方向 | 請求目標位址 | 協議 | 說明 |
 |---|---|---|---|
@@ -31,6 +43,23 @@ networkOpts:
 | **VM 2 ➔ VM 1**| `http://host.lima.internal:7001` 或 `ws://host.lima.internal:7001` | HTTP / WebSocket | 經由本機內部通道直達 |
 | **VM 1 ➔ VM 2**| `http://host.lima.internal:7002` 或 `ws://host.lima.internal:7002` | HTTP / WebSocket | 經由本機內部通道直達 |
 | **外部 WiFi / LAN** | ❌ `http://<你的LAN_IP>:7001` 或 `7002` | 全部被拒絕 | 物理級防禦，綁定 `127.0.0.1` |
+
+</details>
+
+### ✅ 現行替代：host Clash 經窄路 proxy（NIN-273，已實測）
+
+Guest 出站要用 host 唔使開 hostLoopback — 經一條 ssh -R 窄路：
+
+```
+guest curl → 127.0.0.1:7890 (guest loopback, ssh -R 隧道)
+           → host relay127.0.0.1:7891 (過濾 SSRF fence：只准公網目標)
+           → host Clash 127.0.0.1:7890
+```
+
+- 有 Clash（`lima-cli proxy detect` → present）：全部出站自動經此路，斷咗
+  **大聲 fail 唔會靜默直連**（anti-leak）。
+- 冇 Clash（absent）：直連，零 proxy env 殘留。
+- 狀態/修復：`lima-cli proxy status|ensure|sync-env <名>`。
 
 ---
 

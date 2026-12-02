@@ -35,7 +35,8 @@ description: Use when the user wants to create, set up, verify or troubleshoot a
 ## 安全原則（nine-lima 指南）
 
 - 預設全封鎖：`vmType: vz`、純 NAT 出站、唯讀 `~/lima-shared` 掛載、SSH 加固、containerd 全關
-- 現行模板 `hostLoopback: true` = 已解鎖狀態（俾 guest 用 host 代理）；要收緊改返 `false` 重啟 VM（指南 05）
+- 現行模板 `hostLoopback: false` + Clash 窄路 proxy（guest → ssh -R 隧道 → 過濾 relay → host Clash，NIN-273）；guest 碰唔到 host loopback、LAN 全封（指南 05）
+- Guest 出站：有 Clash（marker=present）全部經窄路 proxy，冇 Clash（absent）直連；狀態用 `lima-cli proxy status` 睇、壞咗用 `lima-cli proxy ensure` 修
 - **唔好擅自**加 writable mount、開 port forward、改 network 設定；有需要按指南 05「逐樣解鎖」
 
 ## Troubleshooting

@@ -58,3 +58,53 @@ are already inside sibling scope); dropping gaps 4/5 silently (rejected:
 audit must keep them visible as residual risk).
 
 **Related:** NIN-263, NIN-279, NIN-269, NIN-260.
+
+## D-004 — 2026-12-02 — Clash proxy via narrow ssh path (NIN-273)
+
+**Decision:** Reach the host Clash proxy (`127.0.0.1:7890`) through a
+single narrow path instead of `hostLoopback: true`:
+
+```
+guest 127.0.0.1:7890 (loopback-only listener)
+  --ssh -R (dedicated, ControlPath=none)--> host relay 127.0.0.1:7891
+  (proxy-relay.py SSRF fence: public targets only) --> Clash 127.0.0.1:7890
+```
+
+Supporting choices made while implementing:
+
+1. **Filtering relay (SSRF fence)** — an HTTP proxy lets the client pick
+   the connect target; without a filter a compromised guest could pivot
+   back into host loopback/LAN through Clash. The relay rejects
+   loopback/private/link-local/CGNAT/unknown-host targets (unit-tested
+   19/19).
+2. **Supervisor in `proxy.sh ensure --wait`** — Lima's first-boot
+   `07-etc-environment.sh` runs `loginctl terminate-user`, killing the
+   tunnel's sshd session ~11s into boot; the supervisor re-establishes
+   until create-vm TERMs it (tunnel itself is `nohup`, survives).
+3. **VM↔VM `hostLoopback` unlock removed** (guides/05 table retired) —
+   isolation wins over the guest↔guest convenience (F-05/Decision 5);
+   canary A proves `host.lima.internal` is 000.
+4. **`upgradePackages: false`** — cloud-init's apt ran before proxy
+   converge (direct-first window on first boot); apt moved into the
+   system stage, post-converge, single-path with retry-only.
+5. **`sync-env`** (design delta from proof) — converge rewrites
+   `/etc/environment`, but two carriers keep the old env: limactl's
+   ControlMaster (session env frozen at connect; stale mux made
+   `limactl shell` chase the dead proxy) and the systemd user manager
+   (`unset-environment` didn't stick on the long-lived manager → restart
+   fallback). `create-vm` runs `proxy.sh sync-env` after converge, before
+   the skill download.
+6. **Residuals accepted:** DNS rebinding in the relay (needs
+   attacker-controlled DNS — Low); snapd/apt timer first-boot race (fails,
+   doesn't leak — documented); raw `limactl start` bypassing lima-cli with
+   marker present hard-fails anti-leak after converge's wait — recovery is
+   `lima-cli create-vm <name>` (always start via lima-cli).
+
+**Alternatives rejected:** `hostLoopback: true` + pf fence (needs Admin —
+violates no-Admin); `hostLoopback: true` + guest nftables (guest root
+deletes the fence — F-08); relay on gateway IP (no host interface owns
+192.168.5.2); relay on LAN IP (LAN-exposed — Decision 3); vmnet managed
+network (socket_vmnet needs root); `propagateProxyEnv` native path
+(rewrites to gateway address, unreachable with `hostLoopback: false`).
+
+**Related:** NIN-273, NIN-264, NIN-267, NIN-271, NIN-280, NIN-269.

@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-01
+goal: "Both paths proven on real VM: proxy-only outbound with isolation intact,
+  and clean direct network"

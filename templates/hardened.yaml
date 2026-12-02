@@ -10,6 +10,16 @@
 #   limactl start template:hardened --name=<vm-name> --timeout 30m
 #
 # 本檔案會由 scripts/create-vm.sh 安裝到 ~/.lima/_templates/hardened.yaml
+#
+# NIN-273 (proxy): provisioning reads ~/lima-shared/.proxy-state, which
+# scripts/proxy.sh detect writes BEFORE limactl start. Using this template
+# without running proxy.sh detect first will fail provisioning on purpose
+# (anti-leak: never guess direct when the host may need VPN).
+#
+# Provision execution order (Lima 2.x, every boot, idempotent required):
+#   dependency (inside30-install-packages, BEFORE its default apt)
+#     → data (write converge tool) → system (run converge, then apt)
+#     → user (npm/pip with marker-based env)
 # ==================================================================== #
 
 minimumLimaVersion: 2.0.0
@@ -25,10 +35,12 @@ vmType: vz
 networks: []
 
 networkOpts:
-  # 解鎖（對應指南 05「逐樣解鎖」場景）：允許 Guest 經 NAT 存取 Mac 主機
-  # 127.0.0.1 上嘅服務，例如本機 Clash 代理 (127.0.0.1:7890)。
-  # 代價：VM 內程式亦可連到 Mac 本地服務。要回復嚴格隔離改返 false 並重啟 VM。
-  hostLoopback: true
+  # NIN-273: 關閉 guest → host loopback（包括 gateway192.168.5.2 上所有 port）。
+  # 之前 hostLoopback: true 令 guest 可達 Mac loopback 全部 port、host LAN IP
+  # 服務、以及其他 guest 嘅 forwarded ports（審計 F-05 橫向移動面）。
+  # Clash proxy 改經 ssh -R 窄路（scripts/proxy.sh）：guest 只可達自己
+  # 127.0.0.1:7890 → host 過濾 relay(7891) → Clash(7890)，其餘全部封死。
+  hostLoopback: false
 
 # 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀
 mounts:
@@ -47,26 +59,170 @@ containerd:
   user: false
   system: false
 
-# 7. 自動安全更新：開機自動 apt upgrade
-upgradePackages: true
+# 7. 代理環境：唔好將 host 嘅 proxy env 傳入 guest。
+#    Lima 嘅 propagateProxyEnv 會將 127.0.0.1 rewrite 成 gateway 地址，
+#    而 hostLoopback: false 時 gateway 唔可達 → 會留低壞 proxy env。
+#    guest 嘅 proxy 配置完全由 marker-driven converge 管理（見 provision）。
+propagateProxyEnv: false
 
-# 8. 自動 Provisioning：開箱即用工具鏈
+# 8. 端口轉發：唔好將 guest 127.0.0.1:7890（ssh -R 隧道 listener）
+#    自動 forward 到 host 7890 —— host 7890 係 Clash 自己，會撞 port。
+portForwards:
+  - guestPort: 7890
+    ignore: true
+
+# 9. 自動安全更新：關閉 cloud-init 嘅 package upgrade。
+#    原因（NIN-273 時序）：cloud-init final stage 嘅
+#    package_update_upgrade_install 排喺 scripts_per_boot（即本模板嘅
+#    provision）**之前**，首次 boot 時 proxy config 未寫，apt 會直接
+#    出站 = leak。改為喺 system provision 內、converge 寫好 proxy
+#    config 之後先 apt update/upgrade，時序完全受控。
+#    reboot-if-required 不再自動觸發（功能收窄，記錄於 D-004；
+#    unattended-upgrades 仍負責 security pocket）。
+upgradePackages: false
+
+# 10. 自動 Provisioning：開箱即用工具鏈
 provision:
+  # --- Stage A: dependency ------------------------------------------------
+  # 跑喺 Lima 自己嘅30-install-packages **入面、佢嘅 default apt 之前**。
+  # skipDefaultDependencyResolution 決定性咁成個跳過 default dependency
+  # 安裝（apt/dnf/...）—— 嗰啲 apt 會喺我哋嘅 converge 之前出站 =
+  # first-boot leak。對本模板零損失：
+  #   sshfs   → mountType=virtiofs，用唔到
+  #   iptables→ containerd off + 無 local DNS port，本來就唔裝
+  #   uidmap  → containerd off，用唔到
+  #   rsync   → Ubuntu cloud image 已預裝
+  - mode: dependency
+    skipDefaultDependencyResolution: true
+    script: |
+      #!/bin/bash
+      # NIN-273: carried by this script's skipDefaultDependencyResolution
+      # flag — Lima skips the default dependency apt after running this.
+      # Nothing else to do here.
+      exit 0
+
+  # --- Stage B: data — 寫入 converge 工具到 guest（每次 boot 覆寫 = 同步）---
+  # 獨立檔案好處：create-vm 可以對 running VM 重新執行收斂（marker 變更
+  # 唔使 reboot），亦方便人工除錯。
+  - mode: data
+    path: /usr/local/sbin/nine-lima-proxy-converge
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # nine-lima-proxy-converge — NIN-273 marker-driven guest proxy convergence
+      # Written by templates/hardened.yaml (mode: data); executed by mode: system
+      # every boot, and re-runnable at any time:
+      #   sudo /usr/local/sbin/nine-lima-proxy-converge
+      # Idempotent: converges guest to the marker's desired state.
+      set -euo pipefail
+
+      # NOTE: {{.Home}} in guest script/content context = GUEST home
+      # (/home/lima.guest) — NOT the host home! The shared mount lives at
+      # the host-expanded path, recorded in fstab by cloud-init's mounts
+      # module (init stage, always before this script runs).
+      MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
+      if [ -z "$MOUNT_PT" ]; then
+        echo "NIN-273: cannot locate lima-shared virtiofs mount in /etc/fstab" >&2
+        exit 1
+      fi
+      MARKER="$MOUNT_PT/.proxy-state"
+      APT_CONF=/etc/apt/apt.conf.d/99-nine-lima-proxy
+      PROFILE_D=/etc/profile.d/99-nine-lima-proxy.sh
+      PROXY_URL="http://127.0.0.1:7890"
+      ENV_START="#NIN273-PROXY-START"
+      ENV_END="#NIN273-PROXY-END"
+      WAIT_TRIES=90   # ~180s bound for tunnel establishment (first boot)
+
+      remove_config() {
+        rm -f "$APT_CONF" "$PROFILE_D"
+        if [ -f /etc/environment ] && grep -qF "$ENV_START" /etc/environment; then
+          sed -i "/^${ENV_START}\$/,/^${ENV_END}\$/d" /etc/environment
+        fi
+      }
+
+      STATE="missing"
+      if [ -f "$MARKER" ]; then
+        STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
+      fi
+
+      case "$STATE" in
+        present)
+          # apt：proxy-only，冇 direct fallback（Decision 1）
+          printf 'Acquire::http::Proxy "%s";\nAcquire::https::Proxy "%s";\n' \
+            "$PROXY_URL" "$PROXY_URL" > "$APT_CONF"
+          # login shells（bash -l / su -）
+          {
+            echo "# Managed by nine-lima NIN-273 — regenerated each boot, do not edit"
+            echo "export http_proxy=\"$PROXY_URL\""
+            echo "export https_proxy=\"$PROXY_URL\""
+            echo "export HTTP_PROXY=\"$PROXY_URL\""
+            echo "export HTTPS_PROXY=\"$PROXY_URL\""
+            echo "export no_proxy=\"127.0.0.1,localhost,::1\""
+            echo "export NO_PROXY=\"127.0.0.1,localhost,::1\""
+          } > "$PROFILE_D"
+          # 所有 ssh/pam session（limactl shell、scp、sudo -i）讀 /etc/environment
+          if [ -f /etc/environment ] && grep -qF "$ENV_START" /etc/environment; then
+            sed -i "/^${ENV_START}\$/,/^${ENV_END}\$/d" /etc/environment
+          fi
+          {
+            echo "$ENV_START"
+            echo "http_proxy=$PROXY_URL"
+            echo "https_proxy=$PROXY_URL"
+            echo "HTTP_PROXY=$PROXY_URL"
+            echo "HTTPS_PROXY=$PROXY_URL"
+            echo "no_proxy=127.0.0.1,localhost,::1"
+            echo "NO_PROXY=127.0.0.1,localhost,::1"
+            echo "$ENV_END"
+          } >> /etc/environment
+          # Anti-leak gate: config 已寫（proxy-only，apt 唔會直接出站），
+          # 等全鏈路 functional（guest listener → ssh tunnel → relay → Clash）。
+          # Clash 有任何 HTTP 回應（哪怕502）= path 通；000/refuse/timeout = 斷。
+          # 注意：probe 走 proxy，guest 本地 DNS 唔 involved（absolute-form）。
+          ok=0
+          code="000"
+          for _ in $(seq 1 "$WAIT_TRIES"); do
+            code="$(curl -s -o /dev/null -m 5 -x "$PROXY_URL" -w '%{http_code}' \
+              "http://example.com/" 2>/dev/null || true)"
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "NIN-273 ANTI-LEAK: marker=present but proxy path not functional after ~$((WAIT_TRIES * 2))s" >&2
+            echo "  host side: run proxy.sh ensure <vm>; check Clash 127.0.0.1:7890 and relay 127.0.0.1:7891" >&2
+            exit 1
+          fi
+          echo "nine-lima proxy converge: marker=present, path functional (HTTP $code via proxy)"
+          ;;
+        absent)
+          remove_config
+          echo "nine-lima proxy converge: marker=absent, direct network (proxy config removed)"
+          ;;
+        *)
+          echo "NIN-273 ANTI-LEAK: marker file missing: $MARKER" >&2
+          echo "  run scripts/proxy.sh detect on the host first (use lima-cli create-vm)" >&2
+          exit 1
+          ;; 
+      esac
+      exit 0
+
+  # --- Stage C: system — 先收斂，後 apt（單一路徑，只 retry 唔 fallback）---
   - mode: system
     script: |
       #!/bin/bash
-      set -eux
+      set -eux -o pipefail
       export DEBIAN_FRONTEND=noninteractive
-      # 策略：apt 直連優先（實測直連 archive.ubuntu.com 快而穩）；
-      # host 代理(Clash)對大量套件下載偶爾會返 502，故留作 fallback。
-      ORIG_HTTP_PROXY="${http_proxy:-}"
-      ORIG_HTTPS_PROXY="${https_proxy:-}"
-      ORIG_HTTP_PROXY_UP="${HTTP_PROXY:-}"
-      ORIG_HTTPS_PROXY_UP="${HTTPS_PROXY:-}"
-      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY || true
-      apt-get update -q
-      # 只從 Ubuntu 官方簽名源安裝（不使用 curl|bash 第三方腳本）
+
+      # NIN-273: converge proxy config from marker FIRST (writes proxy-only
+      # apt config; waits for functional tunnel when present; hard-fails
+      # anti-leak on broken path / missing marker), THEN apt on that path.
+      /usr/local/sbin/nine-lima-proxy-converge
+
       apt_install() {
+        apt-get update -q
         apt-get install -y -q -o Acquire::Retries=10 \
           nodejs npm \
           python3 python3-pip python3-venv \
@@ -75,31 +231,63 @@ provision:
       ok=0
       for i in 1 2 3; do
         apt_install && { ok=1; break; }
-        echo "direct apt attempt $i failed, retrying in 10s..."
+        echo "apt attempt $i failed, retrying in 10s..."
         sleep 10
       done
       if [ "$ok" != 1 ]; then
-        echo "direct failed, falling back to host proxy"
-        export http_proxy="$ORIG_HTTP_PROXY" https_proxy="$ORIG_HTTPS_PROXY"
-        export HTTP_PROXY="$ORIG_HTTP_PROXY_UP" HTTPS_PROXY="$ORIG_HTTPS_PROXY_UP"
-        for i in 1 2 3; do
-          apt_install && { ok=1; break; }
-          echo "proxy apt attempt $i failed, retrying in 10s..."
-          sleep 10
-        done
+        echo "NIN-273: apt failed on the configured path (no direct fallback by design)" >&2
+        exit 1
       fi
-      [ "$ok" = 1 ]
-      # 關鍵工具缺一不可（fail fast）
-      command -v node && command -v npm && command -v python3
+      # 關鍵工具缺一不可（fail fast；獨立命令先至受 set -e 保護）
+      command -v node
+      command -v npm
+      command -v python3
 
+      # 系統更新（取代 upgradePackages；喺 proxy config 寫好之後先跑）
+      apt-get upgrade -y -q -o Acquire::Retries=10 || true
+      if [ -f /var/run/reboot-required ]; then
+        echo "NIN-273 note: reboot required after upgrade (not auto-rebooting; see D-004)" >&2
+      fi
+
+  # --- Stage D: user — npm/pip（marker 決定 env；sudo 會剝走 env 要傳入）---
   - mode: user
     script: |
       #!/bin/bash
-      set -eux
+      set -eux -o pipefail
+
+      # NOTE: {{.Home}} in guest script/content context = GUEST home
+      # (/home/lima.guest) — NOT the host home! The shared mount lives at
+      # the host-expanded path, recorded in fstab by cloud-init's mounts
+      # module (init stage, always before this script runs).
+      MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
+      if [ -z "$MOUNT_PT" ]; then
+        echo "NIN-273: cannot locate lima-shared virtiofs mount in /etc/fstab" >&2
+        exit 1
+      fi
+      MARKER="$MOUNT_PT/.proxy-state"
+      PROXY_URL="http://127.0.0.1:7890"
+      STATE="missing"
+      if [ -f "$MARKER" ]; then
+        STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
+      fi
+
+      NPM_PROXY_ARGS=()
+      if [ "$STATE" = "present" ]; then
+        export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL"
+        export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+        export no_proxy="127.0.0.1,localhost,::1" NO_PROXY="127.0.0.1,localhost,::1"
+        NPM_PROXY_ARGS=(env http_proxy="$http_proxy" https_proxy="$https_proxy" \
+          HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY")
+      elif [ "$STATE" = "missing" ]; then
+        echo "NIN-273 ANTI-LEAK: marker file missing: $MARKER" >&2
+        exit 1
+      fi
+      # absent case：唔 export；殘留由 system provision 每次 boot 收斂移除
+
       # opencode v2：官方 npm package @opencode/cli（不 pin 版本 = 跟 latest）
       # 注意：舊 package 'opencode-ai' 停滯喺 v1，唔好再用
       for i in 1 2 3; do
-        sudo npm install -g @opencode/cli --fetch-retries=5 && break
+        sudo "${NPM_PROXY_ARGS[@]}" npm install -g @opencode/cli --fetch-retries=5 && break
         echo "npm attempt $i failed, retrying in 10s..."
         sleep 10
       done
