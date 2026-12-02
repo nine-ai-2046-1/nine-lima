@@ -76,7 +76,7 @@
 
 ## 7. Close-out
 
-- [ ] 7.1 Conventional commit + push to `origin dev/enhancement`.
-- [ ] 7.2 Post `[SUCCESS]` with per-acceptance-criterion evidence;
+- [x] 7.1 Conventional commit + push to `origin dev/enhancement`.
+- [x] 7.2 Post `[SUCCESS]` with per-acceptance-criterion evidence;
   status → ReadyForReview. OpenSpec change NOT archived (awaiting
   reviewer).
