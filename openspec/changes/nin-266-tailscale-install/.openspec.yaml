@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-02
+goal: "Install and autostart Tailscale from its signed official apt repository; wire a redacted create-vm auth-key handoff over stdin/file; prove fake-key failure and unauthenticated idempotency on a disposable VM. Real authenticated success is deliberately deferred to one human-invoked verification with a user-owned one-time key."

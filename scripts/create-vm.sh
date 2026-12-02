@@ -18,6 +18,12 @@ usage() {
   --proxy PORT       NIN-273: 全部 guest 出站經本機 proxy（1-65535 整數）
                      冇預設值、冇 fallback、唔會 auto-detect（Decision
                      2026-12-02）；唔傳 = direct outbound
+  --tailscale-auth-key KEY
+                     Tailscale auth key (discouraged: visible in host argv/history)
+  --tailscale-auth-key-file PATH
+                     Read the Tailscale auth key from a protected file
+  --tailscale-auth-key-stdin
+                     Read the Tailscale auth key from stdin (recommended)
 EOF
   exit 1
 }
@@ -27,6 +33,7 @@ case "$1" in -h|--help) usage ;; esac
 VM_NAME="$1"; shift
 CPUS=""; MEMORY=""; DISK=""
 PROXY_GIVEN=0; PROXY_PORT_OPT=""
+TAILSCALE_AUTH_GIVEN=0; TAILSCALE_AUTH_SOURCE=""; TAILSCALE_AUTH_KEY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --cpus)           CPUS="$2"; shift 2 ;;
@@ -38,6 +45,31 @@ while [ $# -gt 0 ]; do
         exit 1
       fi
       PROXY_GIVEN=1; PROXY_PORT_OPT="$2"; shift 2 ;;
+    --tailscale-auth-key)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --tailscale-auth-key requires a value" >&2
+        exit 1
+      fi
+      [ "$TAILSCALE_AUTH_GIVEN" = 0 ] || { echo "ERROR: Tailscale auth key supplied more than once" >&2; exit 1; }
+      TAILSCALE_AUTH_GIVEN=1; TAILSCALE_AUTH_SOURCE="argument"
+      TAILSCALE_AUTH_KEY="$2"; shift 2 ;;
+    --tailscale-auth-key=*)
+      [ "$TAILSCALE_AUTH_GIVEN" = 0 ] || { echo "ERROR: Tailscale auth key supplied more than once" >&2; exit 1; }
+      TAILSCALE_AUTH_GIVEN=1; TAILSCALE_AUTH_SOURCE="argument"
+      TAILSCALE_AUTH_KEY="${1#*=}"; shift ;;
+    --tailscale-auth-key-file)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --tailscale-auth-key-file requires a path" >&2
+        exit 1
+      fi
+      [ "$TAILSCALE_AUTH_GIVEN" = 0 ] || { echo "ERROR: Tailscale auth key supplied more than once" >&2; exit 1; }
+      TAILSCALE_AUTH_GIVEN=1; TAILSCALE_AUTH_SOURCE="$2"; shift 2 ;;
+    --tailscale-auth-key-file=*)
+      [ "$TAILSCALE_AUTH_GIVEN" = 0 ] || { echo "ERROR: Tailscale auth key supplied more than once" >&2; exit 1; }
+      TAILSCALE_AUTH_GIVEN=1; TAILSCALE_AUTH_SOURCE="${1#*=}"; shift ;;
+    --tailscale-auth-key-stdin)
+      [ "$TAILSCALE_AUTH_GIVEN" = 0 ] || { echo "ERROR: Tailscale auth key supplied more than once" >&2; exit 1; }
+      TAILSCALE_AUTH_GIVEN=1; TAILSCALE_AUTH_SOURCE="stdin"; shift ;;
     *) echo "❌ 未知選項: $1"; usage ;;
   esac
 done
@@ -51,6 +83,39 @@ if [ "$PROXY_GIVEN" = 1 ]; then
     || [ "$PROXY_PORT_OPT" -gt 65535 ] || [ "$PROXY_PORT_OPT" = "7891" ]; then
     echo "❌ --proxy 唔啱：'$PROXY_PORT_OPT' — 需要 1-65535 整數（7891 係 SSRF relay 專用）" >&2
     echo "   冇預設值，唔會 fallback（Decision 2026-12-02）" >&2
+    exit 1
+  fi
+fi
+
+# NIN-266: read and validate the bearer secret before any side effect. The
+# allowed alphabet is deliberately conservative; control characters,
+# whitespace, newlines and NUL bytes fail without echoing the value.
+read_auth_key() {
+  local fd="$1" rc
+  set +e
+  IFS= read -r -d '' TAILSCALE_AUTH_KEY < "$fd"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 1 ]; then
+    echo "ERROR: Tailscale auth key contains a NUL byte or could not be read" >&2
+    exit 1
+  fi
+}
+if [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
+  case "$TAILSCALE_AUTH_SOURCE" in
+    argument) ;;
+    stdin) read_auth_key /dev/stdin ;;
+    *)
+      if [ ! -f "$TAILSCALE_AUTH_SOURCE" ] || [ ! -r "$TAILSCALE_AUTH_SOURCE" ]; then
+        echo "ERROR: Tailscale auth-key file is missing or unreadable" >&2
+        exit 1
+      fi
+      read_auth_key "$TAILSCALE_AUTH_SOURCE"
+      ;;
+  esac
+  if [ -z "$TAILSCALE_AUTH_KEY" ] || [ "${#TAILSCALE_AUTH_KEY}" -gt 4096 ] \
+    || ! [[ "$TAILSCALE_AUTH_KEY" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "ERROR: invalid Tailscale auth key (expected nonempty [A-Za-z0-9._-], max 4096; value redacted)" >&2
     exit 1
   fi
 fi
@@ -239,6 +304,22 @@ if limactl shell "$VM_NAME" -- test -x /usr/local/sbin/nine-lima-proxy-converge 
   bash "$PROXY_SH" sync-env "$VM_NAME"
 else
   echo "ℹ️  舊模板 VM（冇 NIN-273 converge 工具）— 跳過 guest 收斂（recreate 先有窄路）"
+fi
+
+# 3.8) NIN-266: hand the auth key to the guest over stdin. The remote
+# command contains no secret; the root-only guest helper stores it briefly
+# under /run and invokes `tailscale up --auth-key=file:...`, so neither host
+# nor guest command arguments contain the bearer value. The helper removes
+# and overwrites the file on every exit, and reports auth failure loudly.
+if [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
+  echo "==> Tailscale authentication (auth key redacted)"
+  if ! printf '%s' "$TAILSCALE_AUTH_KEY" \
+    | limactl shell "$VM_NAME" -- sudo /usr/local/sbin/nine-lima-tailscale-auth; then
+    unset TAILSCALE_AUTH_KEY
+    echo "ERROR: Tailscale authentication failed; no authenticated success was claimed (key redacted)" >&2
+    exit 1
+  fi
+  unset TAILSCALE_AUTH_KEY
 fi
 
 # 4) 驗證

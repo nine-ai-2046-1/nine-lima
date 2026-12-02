@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-02 (NIN-278: cron installed + enabled as a template contract at build time, user-crontab (no-sudo) path proven, cron PAM/pam_env proxy-env nuance documented; NIN-276: gh + nine-gh clone + global `ngh` added to template/verify; NIN-274: build-time Rust toolchain + global TypeScript added to template/verify; NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
+Last updated: 2026-12-02 (NIN-266: Tailscale installed from its signed official apt repo, autostarted, daemon proxy converged, and create-vm auth keys handed off over stdin/file with redaction; real-key success is a documented human gate; NIN-278: cron installed + enabled as a template contract at build time, user-crontab (no-sudo) path proven, cron PAM/pam_env proxy-env nuance documented; NIN-276: gh + nine-gh clone + global `ngh` added to template/verify; NIN-274: build-time Rust toolchain + global TypeScript added to template/verify; NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
 
 ## Security audit
 
@@ -24,7 +24,7 @@ installs the toolchain, and verifies the result.
 |---|---|
 | `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `check-drift`, `proxy` |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
-| `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy (ensure + guest converge + sync-env), runs verification (no skill downloads — NIN-279) |
+| `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy (ensure + guest converge + sync-env), optionally authenticates Tailscale from a redacted stdin/file/argument key handoff, runs verification (no skill downloads — NIN-279) |
 | `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT` (same contract as create-vm: 1-65535, 7891 reserved, no default, no auto-detect; invalid → error before any side effect); VM missing → clear error pointing at create-vm |
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
@@ -55,7 +55,10 @@ Current settings as of this writing:
   `scripts/proxy.sh` (`marker|ensure|sync-env|status|stop`) +
   `scripts/proxy-relay.py`; guest converge tool:
   `/usr/local/sbin/nine-lima-proxy-converge` (marker-driven, anti-leak).
-  See guides/05 and design.md of `nin-273-clash-proxy-narrow-path`.
+  The same marker converges a `tailscaled.service.d` drop-in because a
+  system service does not inherit `/etc/environment`; the port changes only
+  through explicit `--proxy` and the daemon restarts only when the drop-in
+  changes. See guides/05 and design.md of `nin-273-clash-proxy-narrow-path`.
 - `mounts: ~/lima-shared` — single mount, **read-only**.
 - SSH: random local port bound to 127.0.0.1, no agent forwarding, no X11,
   does not load host `~/.ssh` public keys.
@@ -76,6 +79,18 @@ Current settings as of this writing:
   session (`pam_env`) — proven, see guides/03)** from official
   Ubuntu signed repos only; **single path** — proxy when marker=present
   (retry only, no direct fallback, loud failure), direct when absent.
+  **Tailscale (NIN-266)** uses the official suite-specific signed apt repo
+  (not `install.sh | sh`): `tailscale` + `tailscale-archive-keyring` are
+  installed, `tailscaled` is enabled/started and self-verified, and a
+  marker-derived systemd drop-in gives the daemon the selected explicit
+  proxy. Authentication is not an image artifact: the create-vm key is
+  transferred over stdin to a root-only `/run` file, passed to Tailscale as
+  `--auth-key=file:<path>`, then zeroed/deleted. Direct key argv remains an
+  accepted compatibility form but is discouraged and never printed; the
+  recommended form is `--tailscale-auth-key-stdin`. Generic verification
+  reports, but does not require, a logged-in backend. Real-key success is
+  a human-invoked verification gate; sibling access-policy issues own
+  directional/LAN/public-exposure enforcement.
   NIN-276 also clones `nine-gh` → `/opt/nine-gh` ONCE at build time
   (marker-derived proxy env, no auto-detect; `safe.directory` granted
   for that root-owned path so every account can git-operate on it) and
@@ -146,7 +161,8 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   by NIN-279 (2026-12-02)**: template install, `create-vm.sh` skill
   download and `verify-vm.sh` checks all removed; proven on a fresh VM
   (`nin279-test`: no edge-tts / skill / venv, verification green).
-- No Tailscale yet (NIN-266); `linear` CLI **now ships in guest**
+- Tailscale installation/autostart/auth-key wiring is implemented by
+  NIN-266; `linear` CLI **now ships in guest**
   (NIN-277: clone at `/opt/linear-cli`, global `/usr/local/bin/linear`,
   auth deferred — no credentials in the image); `ngh` landed with
   NIN-276 (`/usr/local/bin/ngh`, clone at `/opt/nine-gh`).

@@ -31,12 +31,14 @@
 - 免 Root 部署到 `~/.local/`
 - 超高安全加固配置 `hardened.yaml` 逐行解析
 - 19 項自動化安全測試套裝 (`verify-security.sh`)
+- Tailscale installation/autostart plus secret-safe `create-vm` auth-key input and proxy-aware daemon configuration (NIN-266)
 
 ### 3. [03-usage-and-workflows.md](./03-usage-and-workflows.md) — 日常使用手冊與工作流
 - 點樣進入 VM（3 種方法：互動 Shell、單次指令、SSH）
 - 檔案共享與隔離原理（Mac ↔ VM 檔案點樣傳）
 - 關鍵概念：`~` 是 VM 內部磁碟，絕非 Mac 磁碟！
-- 預裝工具鏈驗證（Node v24、npm/npx、Python 3.14、TypeScript、Rust 1.97、gh、ngh、linear、vim）
+- 預裝工具鏈驗證（Node v24、npm/npx、Python 3.14、TypeScript、Rust 1.97、gh、ngh、linear、Tailscale、vim）
+- Tailscale verification: service state, optional stdin auth, fake-key loud failure, and the deferred human real-key command (NIN-266)
 - Cron scheduling (NIN-278): no-sudo user `crontab`, sample job proven to fire, cron env + proxy nuance (PAM `pam_env` reads `/etc/environment`)
 
 ### 4. [04-multi-vm-and-lifecycle.md](./04-multi-vm-and-lifecycle.md) — 多 VM 管理與資源配置

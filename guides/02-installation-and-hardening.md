@@ -123,6 +123,45 @@ lima-cli start-vm <name> [--proxy <port>]
 > A bare `limactl start` bypasses marker management (see the D-004 residual
 > in decisions.md) and is NOT the supported way to start these VMs.
 
+### Tailscale installation, autostart, and optional authentication
+
+Every VM created from the current template installs `tailscale` from the
+Tailscale **signed official apt repository** (not `install.sh | sh`) and runs
+`systemctl enable --now tailscaled`. This is also converged on reprovision. If
+`--proxy <port>` is selected, the guest marker configures a systemd drop-in so
+`tailscaled` uses the same proxy path as apt; a system service does not inherit
+`/etc/environment` automatically.
+
+Supply an auth key only when authentication is wanted. The recommended form
+keeps the key out of arguments and shell history:
+
+```bash
+read -r -s -p 'Tailscale one-time auth key: ' TS_AUTH_KEY
+printf '%s' "$TS_AUTH_KEY" | lima-cli create-vm <name> --proxy 9999 \
+  --tailscale-auth-key-stdin
+unset TS_AUTH_KEY
+printf '\n'
+```
+
+A protected file is also supported with `--tailscale-auth-key-file PATH`.
+`--tailscale-auth-key KEY` / `--tailscale-auth-key=KEY` is accepted for
+compatibility, but the direct value is visible in host process arguments and
+can enter shell history; prefer stdin. Never paste a real key into a log,
+ticket, guide, test fixture, or repository file.
+
+The host validates the key before marker/template/VM side effects. It streams
+the value to a root-only guest helper, which stores it briefly as a mode-0600
+file under `/run`, calls Tailscale with `--auth-key=file:<path>`, then
+zero-overwrites and removes it. The key is not placed in the guest SSH command,
+normal output, global proxy marker, or image. Invalid/revoked keys fail loudly;
+create-vm does not claim authenticated success. If the daemon is already
+`Running`, a later create-vm discards the newly supplied key without a
+second `tailscale up`.
+
+This issue wires installation/autostart/auth only. Directional isolation, LAN
+blocking, and no-public-exposure policy are implemented and proven by the
+sibling policy issues, not by this option.
+
 ---
 
 ## 三、 自動化安全合規驗證 (19 項測試)

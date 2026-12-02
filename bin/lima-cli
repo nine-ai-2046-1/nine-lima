@@ -52,7 +52,7 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
   lima-cli start-vm [name] [--proxy PORT]  Start an existing VM (NIN-291: wraps
                      limactl start + the nine-lima start steps — marker write →
                      ensure → guest converge → sync-env). name defaults to the folder name
-  lima-cli verify-vm [name]            14 項驗證（工具鏈/出站/唯讀掛載/posture/proxy 窄路）
+  lima-cli verify-vm [name]            Verify toolchain (including Tailscale), outbound, storage, posture and proxy path
   lima-cli check-drift [name]          NIN-280: read-only three-way template drift check
                      (repo template vs deployed ~/.lima/_templates/hardened.yaml vs
                      instance lima.yaml). No name = host-wide; a name = L1 + that VM.
@@ -67,6 +67,12 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
   --disk SIZE        磁碟 GiB（thin provisioning）
   --proxy PORT       NIN-273: guest 出站經本機 proxy（1-65535；冇預設值、
                      唔 auto-detect — Decision 2026-12-02）；唔傳 = direct
+  --tailscale-auth-key KEY
+                     Tailscale auth key (direct argv; use stdin instead when possible)
+  --tailscale-auth-key-file PATH
+                     Read Tailscale auth key from a protected file
+  --tailscale-auth-key-stdin
+                     Read Tailscale auth key from stdin (recommended; no argv/history)
   --dry-run          只顯示會建咩，唔真係建
 
 start-vm flags (passed to scripts/start-vm.sh; only starts EXISTING VMs):
@@ -139,7 +145,8 @@ case "$cmd" in
       echo "  cwd:      $PWD"
       echo "  template: $CLI_HOME/templates/hardened.yaml"
       echo "  script:   $CLI_HOME/scripts/create-vm.sh"
-      echo "實際執行: lima-cli create-vm $name $*"
+      echo "實際執行: lima-cli create-vm $name [flags]"
+      echo "注意: Tailscale auth-key values are always redacted from dry-run output"
       exit 0
     fi
     exec bash "$CLI_HOME/scripts/create-vm.sh" "$name" "$@"

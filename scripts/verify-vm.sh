@@ -63,6 +63,12 @@ check_cmd linear-cli 'git -C /opt/linear-cli remote get-url origin'
 # live proof on the disposable VM).
 check_cmd crontab   'command -v crontab'
 check_cmd cron-daemon 'systemctl is-active cron | grep -qx active && systemctl is-enabled cron | grep -qx enabled && echo "cron active+enabled"'
+# NIN-266: Tailscale installation/autostart are deterministic; auth state is
+# environment-dependent and therefore reported without requiring a login.
+# A fresh no-key VM is expected to be unauthenticated and still verifies.
+check_cmd tailscale 'tailscale version | head -n1'
+check_cmd tailscaled-daemon 'systemctl is-active tailscaled | grep -qx active && systemctl is-enabled tailscaled | grep -qx enabled && echo "tailscaled active+enabled"'
+check_cmd tailscale-auth-state 'out="$(tailscale status --json 2>/dev/null || true)"; state="$(printf "%s" "$out" | python3 -c '\''import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))'\'' 2>/dev/null)" || exit 1; [ -n "$state" ] && printf "%s\n" "${state} (authentication is intentionally not required by generic verification)"'
 
 # Section 2 retired by NIN-279 (free-tts/edge-tts checks removed); the
 # remaining section numbers are unchanged so existing "section 6/7"

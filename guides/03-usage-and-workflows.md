@@ -103,8 +103,41 @@ git clone https://github.com/user/repo.git
 | **Cargo 工具**| `cargo --version`| `1.97.1` | Ubuntu 官方簽名倉庫（NIN-274，非 Rustup） |
 | **Vim 編輯器**| `vim --version` | `9.2` | Ubuntu 官方倉庫 |
 | **cron (scheduler)** | `crontab -l` | `3.0pl1-209ubuntu1` | Ubuntu signed repos — installed + `systemctl enable --now` at build time, self-verified (NIN-278) |
+| **Tailscale** | `tailscale version` | current stable package | Tailscale official signed apt repo; daemon installed + enabled at build time (NIN-266) |
 
-## 五、 Cron scheduling (NIN-278)
+## 五、 Tailscale auth and verification (NIN-266)
+
+A VM without an auth key still has Tailscale installed and `tailscaled`
+active/enabled; `tailscale status --json` reports an unauthenticated backend.
+The generic `lima-cli verify-vm <name>` command checks command/service state and
+reports auth state, but deliberately does not require a tailnet account.
+
+For the later **human-invoked real-key proof**, generate a fresh one-time key,
+then keep it out of argv/history by piping it on stdin:
+
+```bash
+read -r -s -p 'Tailscale one-time auth key: ' TS_AUTH_KEY
+printf '%s' "$TS_AUTH_KEY" | lima-cli create-vm <name> --proxy 9999 \
+  --tailscale-auth-key-stdin
+unset TS_AUTH_KEY
+printf '\n'
+
+lima-cli verify-vm <name>
+limactl shell <name> -- sudo systemctl is-active tailscaled
+limactl shell <name> -- sudo systemctl is-enabled tailscaled
+limactl shell <name> -- tailscale status
+limactl shell <name> -- tailscale ip -4
+```
+
+Expected after control-plane acceptance: service checks print `active` and
+`enabled`, status includes the VM as running, and `tailscale ip -4` prints a
+Tailscale CGNAT address in `100.64.0.0/10`. Do not put the real key in a
+command argument, output, issue, or repository file. Revoke/delete the key if
+it is reusable or if any command exposed it. This human proof is distinct from
+agent-side install/fake-key tests; true account-authenticated success remains
+unclaimed until a human performs these checks.
+
+## 六、 Cron scheduling (NIN-278)
 
 The VM ships `cron` as a **template contract**, not image luck: the
 system provision installs the `cron` package from the signed Ubuntu

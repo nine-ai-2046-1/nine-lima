@@ -2,7 +2,8 @@
 # HARDENED Lima template — "預設全封鎖，遇到阻礙先逐樣解鎖"
 # Ready-to-use: Ubuntu + Node.js/npm/TypeScript + Python3/pip + Rust
 # (cargo/rustc) + git/gh + nine-gh (global ngh wrapper) + linear-cli
-# (global linear) + opencode
+# (global linear) + Tailscale (signed apt repo; autostart; optional keyed auth)
+# + opencode
 #
 # 一鍵開箱（推薦）：只需要提供 VM 名稱
 #   ./scripts/create-vm.sh <vm-name>
@@ -144,12 +145,45 @@ provision:
       MARKER="$MOUNT_PT/.proxy-state"
       APT_CONF=/etc/apt/apt.conf.d/99-nine-lima-proxy
       PROFILE_D=/etc/profile.d/99-nine-lima-proxy.sh
+      TAILSCALE_DROPIN=/etc/systemd/system/tailscaled.service.d/99-nine-lima-proxy.conf
+      TAILSCALE_ENV_CHANGED=0
       ENV_START="#NIN273-PROXY-START"
       ENV_END="#NIN273-PROXY-END"
       WAIT_TRIES=90   # ~180s bound for tunnel establishment (first boot)
 
+      set_tailscale_proxy() {
+        local proxy_url="$1" tmp
+        mkdir -p "$(dirname "$TAILSCALE_DROPIN")"
+        tmp="$(mktemp)"
+        cat > "$tmp" <<EOF
+      [Service]
+      Environment="http_proxy=$proxy_url"
+      Environment="https_proxy=$proxy_url"
+      Environment="HTTP_PROXY=$proxy_url"
+      Environment="HTTPS_PROXY=$proxy_url"
+      Environment="no_proxy=127.0.0.1,localhost,::1"
+      Environment="NO_PROXY=127.0.0.1,localhost,::1"
+      EOF
+        chmod 0644 "$tmp"
+        if [ ! -f "$TAILSCALE_DROPIN" ] || ! cmp -s "$tmp" "$TAILSCALE_DROPIN"; then
+          mv "$tmp" "$TAILSCALE_DROPIN"
+          TAILSCALE_ENV_CHANGED=1
+        else
+          rm -f "$tmp"
+        fi
+      }
+
+      remove_tailscale_proxy() {
+        if [ -f "$TAILSCALE_DROPIN" ]; then
+          rm -f "$TAILSCALE_DROPIN"
+          TAILSCALE_ENV_CHANGED=1
+        fi
+        rmdir "$(dirname "$TAILSCALE_DROPIN")" 2>/dev/null || true
+      }
+
       remove_config() {
         rm -f "$APT_CONF" "$PROFILE_D"
+        remove_tailscale_proxy
         if [ -f /etc/environment ] && grep -qF "$ENV_START" /etc/environment; then
           sed -i "/^${ENV_START}\$/,/^${ENV_END}\$/d" /etc/environment
         fi
@@ -201,6 +235,10 @@ provision:
             echo "NO_PROXY=127.0.0.1,localhost,::1"
             echo "$ENV_END"
           } >> /etc/environment
+          # NIN-266: tailscaled is a system service and does not inherit
+          # /etc/environment. Converge its daemon environment from the same
+          # marker as apt/login sessions; restart only when the drop-in changes.
+          set_tailscale_proxy "$PROXY_URL"
           # Anti-leak gate: config 已寫（proxy-only，apt 唔會直接出站），
           # 等全鏈路 functional（guest listener → ssh tunnel → relay → Clash）。
           # Clash 有任何 HTTP 回應（哪怕502）= path 通；000/refuse/timeout = 斷。
@@ -233,7 +271,70 @@ provision:
           exit 1
           ;; 
       esac
+      if [ "$TAILSCALE_ENV_CHANGED" = 1 ] && command -v tailscaled >/dev/null 2>&1; then
+        systemctl daemon-reload
+        systemctl try-restart tailscaled
+      fi
       exit 0
+
+  # --- Stage B.5: data — root-only Tailscale auth handoff -------------------
+  - mode: data
+    path: /usr/local/sbin/nine-lima-tailscale-auth
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      # NIN-266: auth key arrives on stdin; never in SSH command arguments,
+      # logs, or persistent guest state. The path passed to Tailscale is only
+      # a root-only file under /run; `file:` makes the CLI read the secret.
+      set -euo pipefail
+      umask 077
+
+      KEY_FILE="$(mktemp /run/nine-lima-tailscale-key.XXXXXX)"
+      cleanup() {
+        if [ -f "$KEY_FILE" ]; then
+          bytes="$(wc -c < "$KEY_FILE" | tr -d ' ')"
+          if [ "${bytes:-0}" -gt 0 ]; then
+            dd if=/dev/zero of="$KEY_FILE" bs=1 count="$bytes" conv=notrunc status=none 2>/dev/null || true
+          fi
+          rm -f "$KEY_FILE"
+        fi
+      }
+      trap cleanup EXIT INT TERM HUP
+
+      cat > "$KEY_FILE"
+      if [ ! -s "$KEY_FILE" ]; then
+        echo "NIN-266: Tailscale auth key is empty" >&2
+        exit 2
+      fi
+      if LC_ALL=C grep -q '[^A-Za-z0-9._-]' "$KEY_FILE"; then
+        echo "NIN-266: Tailscale auth key has invalid characters" >&2
+        exit 2
+      fi
+      bytes="$(wc -c < "$KEY_FILE" | tr -d ' ')"
+      if [ "$bytes" -gt 4096 ]; then
+        echo "NIN-266: Tailscale auth key is too long" >&2
+        exit 2
+      fi
+
+      # Supplying a key to an already-running node must not re-authenticate or
+      # consume a one-time key. The key is still destroyed by the trap.
+      STATE="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))' 2>/dev/null || true)"
+      if [ "$STATE" = "Running" ]; then
+        echo "NIN-266: Tailscale is already authenticated/running; supplied key discarded"
+        exit 0
+      fi
+
+      if ! tailscale up --auth-key="file:$KEY_FILE" --timeout=60s; then
+        echo "NIN-266: Tailscale authentication failed (key redacted)" >&2
+        exit 1
+      fi
+      STATE="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))' 2>/dev/null || true)"
+      if [ "$STATE" != "Running" ]; then
+        echo "NIN-266: Tailscale authentication command returned but daemon is not running (state=$STATE)" >&2
+        exit 1
+      fi
+      echo "NIN-266: Tailscale authenticated and running"
 
   # --- Stage C: system — 先收斂，後 apt（單一路徑，只 retry 唔 fallback）---
   - mode: system
@@ -247,6 +348,52 @@ provision:
       # anti-leak on broken path / missing marker), THEN apt on that path.
       /usr/local/sbin/nine-lima-proxy-converge
 
+      # NIN-266: install from Tailscale's signed official apt repository.
+      # The release key is fetched once over TLS; package metadata and
+      # payloads are then checked by apt against that key. Never use the
+      # mutable `install.sh | sh` pattern or an unverified static download.
+      . /etc/os-release
+      TAILSCALE_SUITE="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+      if [ -z "$TAILSCALE_SUITE" ]; then
+        echo "NIN-266: cannot determine Ubuntu suite for Tailscale repository" >&2
+        exit 1
+      fi
+      TAILSCALE_KEY=/usr/share/keyrings/tailscale-archive-keyring.gpg
+      TAILSCALE_LIST=/etc/apt/sources.list.d/tailscale.list
+      TAILSCALE_SOURCE="deb [signed-by=$TAILSCALE_KEY] https://pkgs.tailscale.com/stable/ubuntu $TAILSCALE_SUITE main"
+      MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
+      MARKER="$MOUNT_PT/.proxy-state"
+      STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
+      TAILSCALE_CURL_PROXY=()
+      case "$STATE" in
+        present)
+          PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
+          if ! printf '%s' "$PROXY_PORT" | grep -qE '^[1-9][0-9]{0,4}$' \
+            || [ "$PROXY_PORT" -gt 65535 ]; then
+            echo "NIN-266: marker=present but proxy port is invalid" >&2
+            exit 1
+          fi
+          TAILSCALE_CURL_PROXY=(-x "http://127.0.0.1:${PROXY_PORT}")
+          ;;
+        absent) ;;
+        *) echo "NIN-266: marker missing or invalid: $MARKER" >&2; exit 1 ;;
+      esac
+      if [ ! -s "$TAILSCALE_KEY" ] || [ ! -f "$TAILSCALE_LIST" ] \
+        || ! grep -qxF "$TAILSCALE_SOURCE" "$TAILSCALE_LIST"; then
+        KEY_TMP="$(mktemp)"
+        trap 'rm -f "${KEY_TMP:-}"' EXIT
+        curl "${TAILSCALE_CURL_PROXY[@]}" --fail --silent --show-error --retry 5 \
+          --proto '=https' --tlsv1.2 \
+          "https://pkgs.tailscale.com/stable/ubuntu/${TAILSCALE_SUITE}.noarmor.gpg" \
+          -o "$KEY_TMP"
+        [ -s "$KEY_TMP" ]
+        install -m 0644 "$KEY_TMP" "$TAILSCALE_KEY"
+        printf '%s\n' "$TAILSCALE_SOURCE" > "$TAILSCALE_LIST"
+        chmod 0644 "$TAILSCALE_LIST"
+        rm -f "$KEY_TMP"
+        trap - EXIT
+      fi
+
       apt_install() {
         apt-get update -q
         # NIN-274: Rust (cargo/rustc + rustfmt/clippy) comes from the SAME
@@ -259,7 +406,7 @@ provision:
           python3 python3-pip python3-venv \
           rustc cargo rustfmt rust-clippy \
           git gh curl ca-certificates unzip \
-          cron
+          cron tailscale tailscale-archive-keyring
       }
       ok=0
       for i in 1 2 3; do
@@ -299,6 +446,16 @@ provision:
       command -v crontab
       systemctl is-active cron
       systemctl is-enabled cron
+
+      # --- NIN-266: Tailscale installed + autostart (build time, root) ---
+      # The proxy drop-in was converged before apt, so a package-started
+      # daemon already uses the marker-selected path. These operations are
+      # idempotent and fail loud if install/autostart did not converge.
+      systemctl enable --now tailscaled
+      command -v tailscale
+      command -v tailscaled
+      systemctl is-active tailscaled
+      systemctl is-enabled tailscaled
 
       # --- NIN-276: nine-gh clone + global ngh (build time, root) ---
       # gh ships from the SAME signed Ubuntu repos as the rest of the
