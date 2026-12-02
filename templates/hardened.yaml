@@ -956,8 +956,9 @@ provision:
 
       # NIN-275: guest user services must start at boot without an interactive
       # login. Resolve the normal interactive account by home/shell rather than
-      # assuming a fixed UID (Lima may use 501/1000/another UID per image).
-      LIMA_USER="$(awk -F: '$3 >= 1000 && $6 ~ /^\/home\// && $7 !~ /(nologin|false)$/ { print $1; exit }' /etc/passwd)"
+      # assuming a UID class; Lima can preserve a macOS UID such as 502, below
+      # the usual Linux user range.
+      LIMA_USER="$(awk -F: '$3 >= 500 && $6 ~ /^\/home\// && $7 !~ /(nologin|false)$/ { print $1; exit }' /etc/passwd)"
       if [ -z "$LIMA_USER" ]; then
         echo "NIN-275: cannot resolve the guest user for systemd lingering" >&2
         exit 1

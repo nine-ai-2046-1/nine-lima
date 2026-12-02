@@ -101,6 +101,16 @@ values=(code(None,None), code(c["username"]+"-wrong",c["password"]+"-wrong"), co
 assert values==(401,401,200), values
 print("auth no/wrong/correct = 401/401/200")'\'''
   check_cmd opencode-proxy-env 'p="$(systemctl --user show -p MainPID --value nine-lima-opencode-backend.service)"; env_now="$(tr "\000" "\n" < "/proc/$p/environ" | sed -n "s/^http_proxy=//p" | head -1)"; expected="${http_proxy:-}"; [ "$env_now" = "$expected" ] && printf "OpenCode inherited marker proxy env: %s\n" "${expected:-direct}"'
+  check_cmd opencode-secret-posture 'python3 -c '\''import json,os,pathlib
+c=json.load(open(os.path.expanduser("~/.config/nine-lima/opencode-access.json")))
+s=c.get("password", "")
+assert len(s) >= 12
+assert s.lower() not in {"password", "changeme", "default", "opencode", "admin", "secret", "nin264-test"}
+for unit in ("nine-lima-opencode-backend.service", "nine-lima-opencode-access.service"):
+    pid=os.popen("systemctl --user show -p MainPID --value "+unit).read().strip()
+    if pid and pathlib.Path("/proc/"+pid+"/cmdline").exists():
+        assert s.encode() not in pathlib.Path("/proc/"+pid+"/cmdline").read_bytes()
+print("credential is create-time-supplied, non-default, and absent from service argv")'\'''
 else
   ok "OpenCode service optional and unconfigured (credential flags not supplied)"
 fi
@@ -236,12 +246,18 @@ else
   bad "a filesystem/container sharing service is active or enabled"
 fi
 
-echo "═══ 5. Network posture ═══"
+echo "═══ 5. Network posture and composite access boundary (NIN-264) ═══"
+if SSH_SMOKE="$(run 'printf host-limactl-ssh-ok')" && [ "$SSH_SMOKE" = "host-limactl-ssh-ok" ]; then
+  ok "intended operator path: host limactl SSH command works"
+else
+  bad "intended operator path: host limactl SSH command failed"
+fi
+
 HL="$(grep -E '^[[:space:]]*hostLoopback:' "$HOME/.lima/$VM/lima.yaml" 2>/dev/null | awk '{print $2}')"
 case "$HL" in
-  true)  echo "  ℹ️  hostLoopback: true（解鎖：guest 可經 NAT 存取 Mac loopback 服務/代理，指南 05）" ;;
-  false) echo "  ℹ️  hostLoopback: false（嚴格隔離：guest 碰唔到 Mac loopback，指南 01）" ;;
-  *)     echo "  ℹ️  hostLoopback: 未設定" ;;
+  false) ok "hostLoopback is explicitly false (guest cannot reach host loopback)" ;;
+  true)  bad "hostLoopback is true; NIN-264 requires the intended isolated posture" ;;
+  *)     bad "hostLoopback is not explicitly false" ;;
 esac
 
 INSTANCE_YAML="$HOME/.lima/$VM/lima.yaml"
@@ -281,6 +297,60 @@ if [ -n "$HA_PID" ]; then
   fi
 else
   bad "cannot determine $VM host-agent pid"
+fi
+
+# NIN-264: prove behavior, not only rule text. A wildcard canary is reachable
+# from guest loopback but not from a fresh synthetic public-style interface.
+# This transient test leaves no listener, address, namespace, or route behind.
+PUBLIC_INGRESS_PROBE="$(cat <<'GUEST'
+set -euo pipefail
+NS=nin264-ns
+VETH=nin264-veth
+PEER=nin264-peer
+PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("0.0.0.0", 0)); print(s.getsockname()[1]); s.close()')"
+LOG="$(mktemp /tmp/nin264-ingress.XXXXXX)"
+SERVER_PID=""
+cleanup() {
+  if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi
+  sudo -n ip netns del "$NS" 2>/dev/null || true
+  sudo -n ip link del "$VETH" 2>/dev/null || true
+  rm -f "$LOG"
+}
+trap cleanup EXIT INT TERM HUP
+sudo -n ip netns del "$NS" 2>/dev/null || true
+sudo -n ip link del "$VETH" 2>/dev/null || true
+sudo -n ip netns add "$NS"
+sudo -n ip link add "$VETH" type veth peer name "$PEER"
+sudo -n ip link set "$PEER" netns "$NS"
+sudo -n ip addr add 203.0.113.1/30 dev "$VETH"
+sudo -n ip link set "$VETH" up
+sudo -n ip netns exec "$NS" ip addr add 203.0.113.2/30 dev "$PEER"
+sudo -n ip netns exec "$NS" ip link set lo up
+sudo -n ip netns exec "$NS" ip link set "$PEER" up
+python3 -m http.server "$PORT" --bind 0.0.0.0 --directory /tmp >"$LOG" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 20); do
+  if env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+    curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${PORT}/" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+kill -0 "$SERVER_PID"
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+  curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:${PORT}/" >/dev/null
+PUBLIC_CODE="$(sudo -n ip netns exec "$NS" env \
+  -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+  curl --noproxy '*' -sS -o /dev/null --max-time 2 -w '%{http_code}' \
+  "http://203.0.113.1:${PORT}/" 2>/dev/null || true)"
+[ -z "$PUBLIC_CODE" ] || [ "$PUBLIC_CODE" = "000" ]
+printf 'loopback=200, synthetic-public=%s\n' "${PUBLIC_CODE:-blocked}"
+GUEST
+)"
+if INGRESS_RESULT="$(run "$PUBLIC_INGRESS_PROBE" 2>/dev/null)" && printf '%s\n' "$INGRESS_RESULT" | grep -q '^loopback=200, synthetic-public='; then
+  ok "wildcard listener accepts loopback and rejects synthetic public ingress: $INGRESS_RESULT"
+else
+  bad "wildcard listener synthetic public-ingress proof failed"
 fi
 
 echo

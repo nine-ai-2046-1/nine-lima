@@ -233,3 +233,35 @@ Serve/Funnel (public-proxy risk and contradicts NIN-272); Lima host forwarding
 service mode).
 
 **Related:** NIN-268, NIN-270, NIN-271, NIN-272, NIN-273, NIN-275.
+
+## D-009 — 2026-12-03 — Verify access controls as one composite boundary (NIN-264)
+
+**Decision:** The access controls shipped by NIN-265, NIN-266, NIN-270, NIN-271,
+NIN-272, and NIN-275 are treated as one acceptance boundary. `verify-vm.sh`
+SHALL fail when `hostLoopback` is not explicitly false, prove the host's
+`limactl` SSH command path, exercise a guest-wide listener through both loopback
+and a transient synthetic public-style network namespace, and retain the
+existing authenticated OpenCode and proxy-path checks. The transient probe is
+removed by a trap and does not become a resident service or firewall exception.
+
+The existing OpenCode systemd integration also assumed Linux UID 1000+ when
+resolving the guest account. Lima preserved UID 502 on a current image, so
+lingering and the configured services could not start. The resolver now accepts
+ordinary UIDs from 500 with an interactive `/home` account; this is integration
+glue, not a new authentication or identity implementation.
+
+Configuration inspection remains useful but is not sufficient: the wildcard
+listener test must show that ordinary non-loopback ingress is actually dropped
+while local access remains. OpenCode credentials are still caller-supplied at
+create time, mode-0600 in the guest, and absent from service command lines; the
+verifier rejects known placeholder values rather than introducing a repository
+default. A Tailscale peer identity cannot be synthesized, so a real authenticated
+same-account positive plus independent public-negative remains one exact human
+proof gate. No automated result may mark that gate complete.
+
+**Alternatives rejected:** duplicating firewall or service code in NIN-264;
+inferring effective reachability solely from nftables text; adding a public
+tunnel for testing; or claiming a real tailnet peer result from synthetic
+interfaces.
+
+**Related:** NIN-264, D-006, D-007, D-008, F-16, F-17.

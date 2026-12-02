@@ -112,14 +112,23 @@ on this VM is temporary and will be reset on the next daemon start/auth path.
 Do not install a Cloudflare Tunnel. Direct same-account access remains
 available over `tailscale0` without Serve/Funnel.
 
-Generic verification checks effective rules and status without requiring a
-Tailscale account. To prove real public exclusion, a human with an authenticated
-VM must run from a same-account device and then from an independent, non-peer
-network:
+Generic verification now proves the effective policy without requiring a
+Tailscale account: it requires `hostLoopback: false`, confirms the host `limactl`
+SSH and selected proxy paths, and starts a transient `0.0.0.0` listener. The
+listener must answer on guest loopback but fail from a synthetic public-style
+non-loopback peer; the verifier removes every test interface, namespace, process,
+and log. Configured OpenCode additionally proves 401 without credentials, 401
+with wrong credentials, and 200 with the caller-supplied credential. To prove
+real identity-based public exclusion, a human with an authenticated VM must run
+from a same-account device and then from an independent, non-peer network:
 
 ```bash
 sudo tailscale serve status
 sudo tailscale funnel status
-curl -fsS --max-time 5 http://<vm-tailnet-ip>:<allowed-test-port>/
-# Repeat the curl from an independent public network; it must fail.
+curl -i --max-time 5 http://<vm-tailnet-ip>:<opencode-port>/api/info
+# Expected without Basic auth: 401.
+curl -fsS --max-time 5 -u '<username>:<password>' \
+  http://<vm-tailnet-ip>:<opencode-port>/api/info
+# Expected from an authenticated same-account peer: 200.
+# Repeat both curls from an independent public non-peer network; both must fail.
 ```
