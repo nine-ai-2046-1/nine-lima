@@ -58,15 +58,17 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
   --cpus N           CPU 數
   --memory SIZE      記憶體（例如 4GiB）
   --disk SIZE        磁碟 GiB（thin provisioning）
+  --proxy PORT       NIN-273: guest 出站經本機 proxy（1-65535；冇預設值、
+                     唔 auto-detect — Decision 2026-12-02）；唔傳 = direct
   --skip-tts-skill   唔安裝 free-tts skill
   --dry-run          只顯示會建咩，唔真係建
 
 proxy 子指令（scripts/proxy.sh）:
-  lima-cli proxy status [name]   四級狀態：host Clash / relay / tunnel / guest probe
+  lima-cli proxy status [name]   狀態報告（present: host/relay/tunnel/guest probe）
   lima-cli proxy ensure [name]   按 marker 修復/建立 relay+隧道（除錯必用）
-  lima-cli proxy detect          探測 host Clash 寫 marker（create-vm 自動做）
   lima-cli proxy stop [name]     結束隧道
   lima-cli proxy sync-env [name] 收斂 env 載體到 marker（bounce stale mux）
+  （marker 由 create-vm --proxy 寫入，冇 detect 子指令 — 唔會探測任何 port）
 
 語義:
   * 所有指令喺「用家當時所在目錄」執行，預設值（VM 名）亦取自該目錄名
@@ -142,17 +144,19 @@ case "$cmd" in
     sub="${1:-status}"
     [ $# -gt 0 ] && shift || true
     case "$sub" in
-      detect)
-        exec bash "$CLI_HOME/scripts/proxy.sh" detect
-        ;;
       status|ensure|stop|sync-env)
         name=""
         if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then name="$1"; shift; fi
         [ -n "$name" ] || name="$(default_vm_name)"
         exec bash "$CLI_HOME/scripts/proxy.sh" "$sub" "$name"
         ;;
+      detect)
+        echo "lima-cli proxy detect 已移除（Decision 2026-12-02：唔會探測任何 proxy port）" >&2
+        echo "  marker 由 create-vm/start-vm 嘅 --proxy flag 寫入" >&2
+        exit 1
+        ;;
       *)
-        echo "lima-cli proxy: 未知子指令: $sub（status|ensure|detect|stop|sync-env）" >&2
+        echo "lima-cli proxy: 未知子指令: ${sub}（status|ensure|stop|sync-env）" >&2
         exit 1
         ;;
     esac
@@ -168,7 +172,7 @@ case "$cmd" in
     ;;
 
   *)
-    echo "lima-cli: 未知指令: $cmd（用 lima-cli help）" >&2
+    echo "lima-cli: 未知指令: ${cmd}（用 lima-cli help）" >&2
     exit 1
     ;;
 esac

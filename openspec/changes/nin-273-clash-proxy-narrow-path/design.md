@@ -3,7 +3,9 @@
 ## Context
 
 - Host: macOS, Lima 2.3.0, `vmType: vz`, no Admin (project constraint),
-  **no real Clash on this host** (port 7890 closed, verified).
+  **no real Clash on this host** (verified) — proofs run against
+  `dev-proxy-fixture.py` on a chosen port (Decision allows "real hosts or
+  equivalent fixtures").
 - Guest reaches the host only through limactl's user-mode NAT. The
   gateway `192.168.5.2` exists **inside the limactl process** — the host
   has no interface in `192.168.5.0/24` (verified: `ifconfig`, `netstat -rn`),
@@ -23,9 +25,9 @@
 ```
 host                                            guest
 ┌────────────────────────────────────────┐      ┌──────────────────────────────┐
-│ Clash 127.0.0.1:7890                  │      │ sshd ← ssh -R (dedicated,    │
-│    ▲                                  │      │  ControlPath=none)           │
-│    │ filter: public targets only      │◄─────│ 127.0.0.1:7890 (listener,    │
+│ Clash 127.0.0.1:<port>                │      │ sshd ← ssh -R (dedicated,    │
+│    ▲    (<port> = --proxy value)       │      │  ControlPath=none)           │
+│    │ filter: public targets only      │◄─────│ 127.0.0.1:<port> (listener,  │
 │ relay 127.0.0.1:7891 (proxy-relay.py) │      │   guest loopback only)       │
 │    ▲                                  │      │   ▲ apt/npm/curl env → here  │
 │    │ ssh -R targets the RELAY         │      └──────────────────────────────┘
@@ -39,7 +41,7 @@ lets the CLIENT choose the proxy's connect target. Without a filter a
 compromised guest could send `CONNECT 127.0.0.1:22` /
 `GET http://10.x.x.x/` through Clash and pivot back into host loopback /
 LAN — reopening exactly what `hostLoopback: false` closes and violating
-Decision's "only port 7890 is reachable". `proxy-relay.py` rejects
+the Decision's "only the specified proxy port is reachable". `proxy-relay.py` rejects
 loopback/private/link-local/CGNAT/blocked-name targets (hostnames are
 resolved; all answers must be public), then pipes bytes unchanged to
 Clash. Unit-tested: 19/19 cases (loopback GET/CONNECT, gateway IP, AWS
@@ -74,19 +76,26 @@ Why this beats the alternatives:
 
 `proxy.sh` subcommands (all idempotent, `principle-make-operations-idempotent`):
 
-- `detect` — probe `127.0.0.1:7890` on the host; write
-  `~/lima-shared/.proxy-state` (`present`/`absent` + timestamp). Must run
-  **before** `limactl start` so boot scripts see fresh state.
+- `marker <present|absent> [port]` — write
+  `~/lima-shared/.proxy-state` (`present` + `port=<N>` / `absent` +
+  timestamp), validating the port (1–65535, 7891 reserved for the relay).
+  Called **only** from create-vm/start-vm with the `--proxy` value, before
+  `limactl start` so boot scripts see fresh state. **No probe of any port
+  exists** (the original `detect`/`nc -z 7890` was removed per Decision
+  2026-12-02); `ensure`/`sync-env` hard-error on a missing marker instead
+  of detecting.
 - `ensure [--wait] <vm>` —
   - `absent` → tear down tunnel + relay, return (direct network).
-  - `present` → anti-leak gate FIRST (hard error if Clash is down — never
+  - `present` → anti-leak gate FIRST (hard error if the marker's
+    user-specified port is down — never
     leave the guest thinking it has a proxy), start the **filtering relay**
-    (host-wide singleton, loopback-only, pid
+    (host-wide singleton, loopback-only, upstream = marker port, pid
     `~/.lima/nine-lima-proxy-relay.pid`, log
-    `~/.lima/nine-lima-proxy-relay.log`), bounded wait for
+    `~/.lima/nine-lima-proxy-relay.log`; auto-restarts when the marker
+    port changed), bounded wait for
     ssh.config+sshd (only with `--wait`, `WAIT_TIMEOUT=1200s` to cover
     image download), then establish a **dedicated** detached SSH session
-    (`ControlPath=none`, `-N -R 127.0.0.1:7890:127.0.0.1:7891` — targets
+    (`ControlPath=none`, `-N -R 127.0.0.1:<port>:127.0.0.1:7891` — targets
     the RELAY, `ExitOnForwardFailure=yes`, keepalives), per-VM pid file
     `~/.lima/<vm>/nine-lima-proxy.pid`, confirmed by a **data probe**
     (absolute-form HTTP through guest listener → relay → Clash).
@@ -95,11 +104,15 @@ Why this beats the alternatives:
     create-vm TERMs it. Rationale: first-boot `terminate-user` kills the
     session (see Decision).
   - `tunnel_alive` verifies the pid is genuinely our `ssh -R` command line
-    (pid-recycling guard); `kill_vm_tunnels` kills by pgrep pattern, not
-    just the pid file (heals pid-file/holder desync — an orphan tunnel was
+    (pid-recycling guard); `kill_vm_tunnels` kills by pgrep pattern
+    anchored on the fixed relay side (port-agnostic — heals pid-file/holder
+    desync and stale old-port tunnels after a marker port change — an
+    orphan tunnel was
     observed hiding behind a stale pid file during apply).
-- `status <vm>` — four-level report: host Clash / relay / tunnel pid /
-  guest data probe. Data-level probes throughout: sshd accepts TCP to a
+- `status <vm>` — report (present → four-level: host Clash / relay /
+  tunnel pid /
+  guest data probe, port from marker). Data-level probes throughout: sshd
+  accepts TCP to a
   forward even when the host side is dead, so connect-level probes
   false-positive (observed experimentally).
 - `sync-env <vm>` — converge the two long-lived env carriers to the
@@ -141,9 +154,11 @@ designed).
 networkOpts:
   hostLoopback: false          # kills F-05 paths 3-5
 propagateProxyEnv: false       # host env proxies must not rewrite to gateway
-portForwards:
-  - guestPort: 7890
-    ignore: true               # never auto-forward guest 7890 to host 7890
+portForwards:                  # RENDERED per --proxy by create-vm
+  - guestPort: __NIN273_PROXY_PORT__
+    ignore: true               # never auto-forward the guest tunnel
+                                # listener onto the host's proxy port
+                                # (absent → whole block removed)
 upgradePackages: false         # cloud-init apt runs BEFORE our converge in
                                # final stage = first-boot leak; apt moves
                                # into system provision, post-converge
@@ -168,7 +183,9 @@ order: dependency → data → yq → system → user):
   absent — never empty proxy vars).
 
 The converge tool:
-- `present` → write proxy-only config: `/etc/apt/apt.conf.d/99-nine-lima-proxy`,
+- `present` → read `port=` from the marker (missing/invalid → anti-leak
+  hard-fail, never a guessed port) and write proxy-only config:
+  `/etc/apt/apt.conf.d/99-nine-lima-proxy`,
   `/etc/profile.d/99-nine-lima-proxy.sh`, and a `#NIN273-PROXY-*` block in
   `/etc/environment` (PAM delivers it to `limactl shell`, scp, sudo -i
   sessions); then **bounded wait (~180s) for a functional path**
@@ -176,30 +193,38 @@ The converge tool:
   hard-fail anti-leak on timeout.
 - `absent` → remove all three (converges present→absent transitions on a
   running VM).
-- `missing` → hard-fail anti-leak (`proxy.sh detect` was never run).
+- `missing` → hard-fail anti-leak (create-vm/start-vm was never run —
+  there is no auto-detect).
 
 ### 3. Wiring — `scripts/create-vm.sh`, `bin/lima-cli`
 
-1. `proxy.sh detect` (marker) →
-2. background `proxy.sh ensure --wait <vm>` (supervisor; waits for ssh,
+1. parse + validate `--proxy <port>` (1–65535 integer; invalid → clear
+   error, **no default/fallback**, before any side effect) →
+2. render the template (`__NIN273_PROXY_PORT__` → port; no flag → remove
+   the portForwards block) + `limactl template validate` →
+3. `proxy.sh marker present <port>|absent` (+ patch an existing instance
+   `lima.yaml`'s portForwards — instance files are resolved copies, the
+   template edit alone doesn't reach them) →
+4. background `proxy.sh ensure --wait <vm>` (supervisor; waits for ssh,
    establishes, keeps alive through boot) →
-3. `limactl start` →
-4. supervisor lifecycle: still running → TERM it (tunnel survives, nohup);
+5. `limactl start` →
+6. supervisor lifecycle: still running → TERM it (tunnel survives, nohup);
    already exited → collect status (absent=0 pass / error≠0 fail loud) →
-5. foreground `proxy.sh ensure <vm>` (idempotent re-check/repair) →
-6. run the guest converge tool via `limactl shell` (covers marker changes
+7. foreground `proxy.sh ensure <vm>` (idempotent re-check/repair) →
+8. run the guest converge tool via `limactl shell` (covers marker changes
    on an already-running VM; skipped with a note for old-template VMs) →
-6.5 `proxy.sh sync-env <vm>` (same branch as converge): bounce a stale
+8.5 `proxy.sh sync-env <vm>` (same branch as converge): bounce a stale
    ControlMaster + converge systemd user-manager env — MUST run before the
    skill download, because the skill download rides `limactl shell` and a
    stale mux would send curl after the dead proxy (proof run #2) →
-7. free-tts skill download — **no unset-proxy fallback** (curl inherits
+9. free-tts skill download — **no unset-proxy fallback** (curl inherits
    proxy from `/etc/environment` when present; failure is loud) →
-8. `verify-vm.sh` (includes the new proxy section).
+10. `verify-vm.sh` (includes the new proxy section).
 
-`lima-cli proxy status|ensure|detect|stop|sync-env` exposes repair for
-mid-session tunnel death (detection is create/start-scoped per Requirements;
-mid-session Clash toggles need `ensure` or a restart — documented) and for
+`lima-cli proxy status|ensure|stop|sync-env` exposes repair for
+mid-session tunnel death (marker writing is create/start-scoped per
+Requirements; mid-session proxy toggles need `recreate with/without
+--proxy` or a restart — documented) and for
 stale env carriers after a manual converge.
 
 ### 4. Verification — `scripts/verify-vm.sh` (new section 6)
@@ -220,8 +245,9 @@ stale env carriers after a manual converge.
     `127.0.0.1:<ssh-forward-port>` must get **403 from the relay** and
     never an SSH banner — proves the SSRF fence (a broken fence would let
     Clash dial through and return the banner);
-  - **C** guest → host LAN IP:7890 must be refused + host `lsof` shows
-    7890/7891 bound to `127.0.0.1` only — not LAN-exposed.
+  - **C** guest → host LAN IP:<marker-port> must be refused (absent →
+    probe skipped) + host `lsof` shows
+    <marker-port>/7891 bound to `127.0.0.1` only — not LAN-exposed.
 
 ### 5. Docs
 
@@ -234,14 +260,16 @@ stale env carriers after a manual converge.
 
 ## Proof matrix (acceptance criteria)
 
-Path A (Clash present — **fixture**: `dev-proxy-fixture.py` on host
-`127.0.0.1:7890`, allowed by Decision "real hosts or equivalent fixtures";
-real Clash absent on this host):
+Path A (`--proxy <port>` given — **fixture**: `dev-proxy-fixture.py` on host
+`127.0.0.1:<port>` (proof uses a NON-default port, e.g. 9999, to prove the
+value flows from the flag), allowed by Decision "real hosts or equivalent
+fixtures"; real Clash absent on this host):
 
 1. apt/npm/curl requests arrive at the fixture log — **no direct attempt**:
    stop the fixture → `apt-get update` in the guest FAILS (proves
-   proxy-only config, no direct fallback), restart → succeeds.
-2. Anti-leak: marker present + Clash down → `proxy.sh ensure` hard-errors
+   proxy-only config, no direct fallback; error names `<port>`), restart →
+   succeeds.
+2. Anti-leak: marker present + proxy down → `proxy.sh ensure` hard-errors
    BEFORE starting relay/tunnel (no leftovers), converge hard-fails.
 3. Isolation with tunnel UP: canary A (gateway)000, canary B (SSRF fence
    403, no banner), canary C (LAN refused + loopback-only binds).
@@ -249,9 +277,13 @@ real Clash absent on this host):
    "tunnel lost — re-establishing" (or converge passed despite
    `terminate-user`), provisioning completes.
 
-Path B (no Clash): fixture down → `detect` absent → ensure tears down
+Path B (no `--proxy`): marker `absent` **even with a listener up on any
+port** (no-detect negative: zero probe traffic to it) → ensure tears down
 tunnel+relay → converge removes all proxy config → direct curl 200, zero
 stale files/env.
+
+Flag validation: `--proxy abc|0|65536|7891` → clear error, no side
+effects (no marker write, no VM change).
 
 Idempotency: `ensure` twice → no-op; `create-vm` on an existing VM twice →
 converge re-run converges to same state; reboot → converge re-converges.
@@ -259,7 +291,8 @@ converge re-run converges to same state; reboot → converge re-converges.
 ## Risks / notes
 
 - Mid-session tunnel death → `verify-vm` detects, `lima-cli proxy ensure`
-  repairs (detection is create/start-scoped per Requirements; documented).
+  repairs (marker writing is create/start-scoped per Requirements;
+  documented).
 - First-boot converge waits up to ~180s for the tunnel; timeout is a hard
   provisioning error (loud, not leaky). Supervisor normally re-establishes
   within ~10s of the `terminate-user` kill.

@@ -2,24 +2,28 @@
 # ====================================================================
 # proxy.sh — Clash narrow-path helper (NIN-273)
 #
-# Manages the single-port guest→host proxy path: host detects Clash on
-# 127.0.0.1:7890, records a marker for the guest, and holds:
-#   guest 127.0.0.1:7890 --ssh -R--> host relay 127.0.0.1:7891
-#   (proxy-relay.py, SSRF fence) --filter--> Clash 127.0.0.1:7890
+# Manages the single-port guest→host proxy path. The proxy port comes ONLY
+# from the --proxy flag (Decision 2026-12-02: never auto-detected — no probe
+# of 7890 or any other port); create-vm/start-vm writes it to the marker
+# BEFORE limactl start, and everything downstream reads the marker:
+#   guest 127.0.0.1:<port> --ssh -R--> host relay 127.0.0.1:7891
+#   (proxy-relay.py, SSRF fence) --filter--> Clash 127.0.0.1:<port>
 # No hostLoopback, loopback-only binds at every hop, no LAN exposure.
 # The relay exists because an HTTP proxy can be asked to connect ANYWHERE:
 # without the filter a compromised guest could pivot back into host
 # loopback/LAN through Clash (reopening what hostLoopback:false closes).
+# 7891 (relay) is INTERNAL and fixed; the user-facing port is whatever
+# --proxy was given (validated 1-65535, never defaulted, 7891 reserved).
 #
 # Usage:
-#   proxy.sh detect                 # probe host 7890, write marker (idempotent)
+#   proxy.sh marker <present|absent> [port]  # write marker (flag-driven, no probe)
 #   proxy.sh ensure [--wait] <vm>   # establish/maintain relay+tunnel per marker
 #   proxy.sh sync-env <vm>          # converge session/user-manager env to marker
-#   proxy.sh status <vm>            # four-level report
+#   proxy.sh status <vm>            # report (present: four-level path check)
 #   proxy.sh stop <vm>              # terminate held tunnel (if any)
 #
 # Marker file (guest sees it via the read-only shared mount):
-#   ~/lima-shared/.proxy-state      # "present|absent" + timestamp
+#   ~/lima-shared/.proxy-state      # "present" + "port=<N>" | "absent", + timestamp
 #
 # Design notes (proven on real VMs, 2026-12-01):
 # - DEDICATED ssh connection (ControlPath=none): riding limactl's
@@ -37,11 +41,13 @@ set -euo pipefail
 
 export PATH="$HOME/.local/bin:$PATH"
 
-PROXY_PORT=7890                 # Clash (upstream)
-RELAY_PORT=7891                 # filtering relay (SSRF fence, proxy-relay.py)
-GUEST_LISTEN="127.0.0.1:${PROXY_PORT}"   # guest-side tunnel listener (proxy env points here)
+RELAY_PORT=7891                 # filtering relay (SSRF fence, proxy-relay.py) — INTERNAL, fixed
 HOST_TARGET="127.0.0.1:${RELAY_PORT}"    # ssh -R destination = relay, NOT Clash directly
-PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
+# Populated by load_marker_port() from the marker — the port is ONLY ever
+# user-specified (--proxy), never probed/defaulted (Decision 2026-12-02).
+PROXY_PORT=""                   # Clash (upstream), from marker
+GUEST_LISTEN=""                 # guest-side tunnel listener 127.0.0.1:<port>
+PROXY_URL=""                    # http://127.0.0.1:<port>
 MARKER="$HOME/lima-shared/.proxy-state"
 PID_FILE_DIR="$HOME/.lima"
 RELAY_PID_FILE="$PID_FILE_DIR/nine-lima-proxy-relay.pid"
@@ -51,23 +57,29 @@ PROBE_TRIES=20            # post-establish: bound for guest data probe
 
 usage() {
   cat <<'EOF'
-用法: proxy.sh <detect|ensure|sync-env|status|stop> [--wait] [vm-name]
-  detect             探測 host 127.0.0.1:7890，寫 marker（冇 VM 都得）
+用法: proxy.sh <marker|ensure|sync-env|status|stop> [--wait] [vm-name]
+  marker <present|absent> [port]  寫 marker（present 必須帶 port1-65535；
+                     由 create-vm/start-vm 按 --proxy 傳入，冇探測）
   ensure [--wait] <vm>  按 marker 建立/維持 relay(7891)+隧道：
-                     guest127.0.0.1:7890 → host relay → Clash7890
+                     guest127.0.0.1:<port> → host relay → Clash<port>
                      （--wait: bounded 等待 ssh.config + sshd，供 create 用）
   sync-env <vm>      收斂 env 載體到 marker 狀態（bounce stale ControlMaster +
                      user manager env；converge 之後、skill download 之前跑）
-  status <vm>        四級狀態：host7890 / relay / tunnel / guest data probe
+  status <vm>        狀態報告（present: host/relay/tunnel/guest data probe）
   stop <vm>          結束已建立嘅隧道
 EOF
   exit 1
 }
 
 # --- marker helpers -------------------------------------------------
-write_marker() { # $1 = present|absent
+write_marker() { # $1 = present|absent, $2 = port (required when present)
+  local state="$1" port="${2:-}"
   mkdir -p "$(dirname "$MARKER")"
-  printf '%s\nupdated=%s\n' "$1" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MARKER.tmp"
+  if [ "$state" = "present" ]; then
+    printf 'present\nport=%s\nupdated=%s\n' "$port" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MARKER.tmp"
+  else
+    printf 'absent\nupdated=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MARKER.tmp"
+  fi
   mv -f "$MARKER.tmp" "$MARKER"
 }
 
@@ -76,7 +88,60 @@ marker_state() { # echoes present|absent|missing
   head -1 "$MARKER" | grep -qx present && echo present || echo absent
 }
 
-host_proxy_up() {
+marker_port() { # echoes port=N value when marker=present, else empty
+  [ -f "$MARKER" ] || return 0
+  sed -n 's/^port=//p' "$MARKER" | head -1
+}
+
+# Populate PROXY_PORT/GUEST_LISTEN/PROXY_URL from the marker.
+# rc=0: loaded (present with valid port, or absent → empty)
+# rc=2: marker=present but port missing/invalid → caller must hard-fail
+#       (never guess a port — Decision 2026-12-02: no defaults)
+load_marker_port() {
+  PROXY_PORT=""; GUEST_LISTEN=""; PROXY_URL=""
+  local state; state="$(marker_state)"
+  [ "$state" = "present" ] || return 0
+  local port; port="$(marker_port)"
+  if ! printf '%s' "$port" | grep -qE '^[1-9][0-9]{0,4}$' || [ "$port" -gt 65535 ]; then
+    echo "marker: ERROR marker=present but port='$port' missing/invalid (1-65535 required)" >&2
+    return 2
+  fi
+  PROXY_PORT="$port"
+  GUEST_LISTEN="127.0.0.1:${PROXY_PORT}"
+  PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
+  return 0
+}
+
+cmd_marker() { # $1 = present|absent, $2 = port
+  local state="${1:-}" port="${2:-}"
+  case "$state" in
+    present)
+      if ! printf '%s' "$port" | grep -qE '^[1-9][0-9]{0,4}$' || [ "$port" -gt 65535 ]; then
+        echo "marker: ERROR present 需要有效 port（1-65535 整數），收到 '$port'" >&2
+        echo "  （冇預設值 — 傳 --proxy <port> 入 create-vm/start-vm）" >&2
+        exit 1
+      fi
+      if [ "$port" = "$RELAY_PORT" ]; then
+        echo "marker: ERROR port=$port 係 SSRF relay 專用（7891），唔可以用作 proxy port" >&2
+        echo "  （relay 同 Clash 會撞位，anti-leak gate 會假陽性）" >&2
+        exit 1
+      fi
+      write_marker present "$port"
+      echo "marker: present port=${port}（用戶指定，非探測）"
+      ;;
+    absent)
+      write_marker absent
+      echo "marker: absent（direct outbound）"
+      ;;
+    *)
+      echo "marker: ERROR 用法: proxy.sh marker <present|absent> [port]" >&2
+      exit 1
+      ;;
+  esac
+}
+
+host_proxy_up() { # probes the USER-SPECIFIED port from the marker (not a detection scan)
+  [ -n "$PROXY_PORT" ] || return 1
   nc -z -w1 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1
 }
 
@@ -85,10 +150,18 @@ relay_up() {
   nc -z -w1 127.0.0.1 "$RELAY_PORT" >/dev/null 2>&1
 }
 
-start_relay() { # idempotent — one host-wide relay serves all VMs
+start_relay() { # idempotent — one host-wide relay serves all VMs (marker port)
+  local want_up="${PROXY_PORT:?start_relay: load_marker_port first}"
   if relay_up; then
-    echo "relay: already listening on 127.0.0.1:${RELAY_PORT}"
-    return 0
+    # relay is host-wide: if its upstream ≠ current marker port, restart it
+    local cur_up
+    cur_up="$(relay_upstream)"
+    if [ "$cur_up" = "$want_up" ]; then
+      echo "relay: already listening on 127.0.0.1:${RELAY_PORT} → 127.0.0.1:${want_up}"
+      return 0
+    fi
+    echo "relay: upstream changed (${cur_up:-?} → ${want_up}) — restarting"
+    stop_relay
   fi
   local py
   py="$(command -v python3 || true)"
@@ -106,19 +179,27 @@ start_relay() { # idempotent — one host-wide relay serves all VMs
     [ -n "$old" ] && kill "$old" 2>/dev/null || true
     rm -f "$RELAY_PID_FILE"
   fi
-  nohup "$py" "$SCRIPT_DIR/proxy-relay.py" "$RELAY_PORT" "$PROXY_PORT" \
+  nohup "$py" "$SCRIPT_DIR/proxy-relay.py" "$RELAY_PORT" "$want_up" \
     >>"$PID_FILE_DIR/nine-lima-proxy-relay.log" 2>&1 &
   local pid=$!
   echo "$pid" > "$RELAY_PID_FILE"
   # wait for bind
   local i
   for i in $(seq 1 20); do
-    relay_up && { echo "relay: up (pid $pid)127.0.0.1:${RELAY_PORT} → 127.0.0.1:${PROXY_PORT}"; return 0; }
+    relay_up && { echo "relay: up (pid $pid)127.0.0.1:${RELAY_PORT} → 127.0.0.1:${want_up}"; return 0; }
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.5
   done
   echo "relay: ERROR failed to start (see $PID_FILE_DIR/nine-lima-proxy-relay.log)" >&2
   exit 1
+}
+
+relay_upstream() { # echoes upstream port of the running relay, else empty
+  [ -f "$RELAY_PID_FILE" ] || return 0
+  local pid; pid="$(cat "$RELAY_PID_FILE" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || { echo ""; return 0; }
+  # cmdline: ... proxy-relay.py <listen> <upstream>
+  ps -p "$pid" -o command= 2>/dev/null | awk '{print $NF}'
 }
 
 stop_relay() {
@@ -144,14 +225,16 @@ pid_file()  { echo "$PID_FILE_DIR/$1/nine-lima-proxy.pid"; }
 log_file()  { echo "$PID_FILE_DIR/$1/nine-lima-proxy.log"; }
 ssh_config(){ echo "$PID_FILE_DIR/$1/ssh.config"; }
 
-tunnel_alive() { # $1 = vm — pid exists, is alive, AND is really our ssh -R 7890
+tunnel_alive() { # $1 = vm — pid exists, is alive, AND is really our ssh -R
   local pf; pf="$(pid_file "$1")"
   [ -f "$pf" ] || return 1
   local pid; pid="$(cat "$pf" 2>/dev/null || true)"
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  # guard against pid recycling: must be ssh with our -R forward
-  ps -p "$pid" -o command= 2>/dev/null | grep -q "ssh .*-R ${GUEST_LISTEN}:${HOST_TARGET}"
+  # guard against pid recycling: must be ssh with our -R to the fixed relay
+  # side (port-agnostic on the guest side — works for any marker port).
+  # [0-9][0-9]* not [0-9]+ / [0-9]\+: portable across grep(BRE)/pgrep(ERE).
+  ps -p "$pid" -o command= 2>/dev/null | grep -q "ssh .*-R 127\.0\.0\.1:[0-9][0-9]*:127\.0\.0\.1:${RELAY_PORT}"
 }
 
 # Run a command in the guest over a DEDICATED ssh connection (never the mux).
@@ -191,37 +274,31 @@ guest_ssh_up() { # $1 = vm
     "lima-$1" true >/dev/null 2>&1
 }
 
-# Best-effort: remove any stale mux-registered 7890 forward on limactl's
+# Best-effort: remove any stale mux-registered forward on limactl's
 # ControlMaster (class of stale state observed experimentally).
+# Uses the marker's current port; when the marker is absent we cannot know
+# the old spec, so it no-ops (kill_vm_tunnels still kills the dedicated
+# tunnel port-agnostically — see below).
 cancel_mux_forward() { # $1 = vm
+  [ -n "$GUEST_LISTEN" ] || return 0
   local cfg; cfg="$(ssh_config "$1")"
   [ -f "$cfg" ] || return 0
   ssh -F "$cfg" -O cancel -R "$GUEST_LISTEN:$HOST_TARGET" "lima-$1" \
     >/dev/null 2>&1 || true
 }
 
-# Kill EVERY dedicated -R tunnel for this vm, regardless of pid-file state.
-# Guards against pid-file/holder desync (observed: a stale pid file hid a
-# live orphan tunnel that held the guest port and made re-establishment
-# silently ride the old path).
+# Kill EVERY dedicated -R tunnel for this vm, regardless of pid-file state
+# AND regardless of which guest port it holds (pattern anchors on the fixed
+# relay side 127.0.0.1:7891): guards against pid-file/holder desync and
+# against a marker port change leaving the old-port tunnel behind.
 kill_vm_tunnels() { # $1 = vm
   local vm="$1" pids pid
-  pids="$(pgrep -f "ssh .*-R ${GUEST_LISTEN}:${HOST_TARGET}.*lima-${vm}\$" || true)"
+  pids="$(pgrep -f "ssh .*-R 127\.0\.0\.1:[0-9][0-9]*:127\.0\.0\.1:${RELAY_PORT}.*lima-${vm}\$" || true)"
   for pid in $pids; do
     kill "$pid" 2>/dev/null || true
     echo "kill_vm_tunnels[$vm]: terminated orphan/dedicated tunnel pid $pid"
   done
   rm -f "$(pid_file "$vm")"
-}
-
-cmd_detect() {
-  if host_proxy_up; then
-    write_marker present
-    echo "detect: host 127.0.0.1:${PROXY_PORT} OPEN → marker=present"
-  else
-    write_marker absent
-    echo "detect: host 127.0.0.1:${PROXY_PORT} closed → marker=absent"
-  fi
 }
 
 # Establish (or re-establish) the tunnel for $1 (vm): full teardown of any
@@ -279,8 +356,15 @@ cmd_ensure() { # $1 = --wait|vm, $2 = vm|-
   local vm="${1:?vm name required}"
   local state; state="$(marker_state)"
   if [ "$state" = "missing" ]; then
-    cmd_detect
-    state="$(marker_state)"
+    # Decision 2026-12-02: NEVER probe/auto-detect. Marker is written only
+    # by create-vm/start-vm from --proxy. Missing here = caller error.
+    echo "ensure[$vm]: ERROR marker missing ($MARKER) — run create-vm/start-vm first" >&2
+    echo "  （冇 auto-detect：port 只可以嚟自 --proxy <port>）" >&2
+    exit 1
+  fi
+  if ! load_marker_port; then
+    echo "ensure[$vm]: ERROR invalid marker port (see above) — recreate with --proxy <port>" >&2
+    exit 1
   fi
 
   if [ "$state" = "absent" ]; then
@@ -354,6 +438,7 @@ cmd_ensure() { # $1 = --wait|vm, $2 = vm|-
 
 cmd_stop() { # $1 = vm
   local vm="${1:?vm name required}"
+  load_marker_port || true   # best-effort: sets GUEST_LISTEN for the mux cancel
   kill_vm_tunnels "$vm"
   cancel_mux_forward "$vm"
   echo "stop[$vm]: tunnel state cleared"
@@ -375,7 +460,11 @@ cmd_sync_env() { # $1 = vm
   local vm="${1:?vm name required}"
   local state; state="$(marker_state)"
   if [ "$state" = "missing" ]; then
-    echo "sync-env[$vm]: ERROR marker missing — run detect first" >&2
+    echo "sync-env[$vm]: ERROR marker missing — run create-vm/start-vm first" >&2
+    exit 1
+  fi
+  if ! load_marker_port; then
+    echo "sync-env[$vm]: ERROR invalid marker port (see above)" >&2
     exit 1
   fi
   local cfg; cfg="$(ssh_config "$vm")"
@@ -470,15 +559,31 @@ cmd_sync_env() { # $1 = vm
 cmd_status() { # $1 = vm
   local vm="${1:?vm name required}"
   local state; state="$(marker_state)"
+  if [ "$state" = "missing" ]; then
+    echo "proxy status [$vm]"
+    echo "  marker:              missing ($MARKER)"
+    echo "  ⚠️  marker missing — run create-vm/start-vm（marker 只由 --proxy flag 寫入，冇 auto-detect）"
+    return 1
+  fi
+  local port_note="(no port — marker ${state})"
+  if [ "$state" = "present" ]; then
+    if load_marker_port; then
+      port_note="$PROXY_PORT"
+    else
+      port_note="INVALID (see marker)"
+    fi
+  fi
   local host_ok=no relay_ok=no tunnel_ok=no guest_ok=no
-  host_proxy_up && host_ok=yes
+  if [ "$state" = "present" ] && [ -n "$PROXY_PORT" ]; then
+    host_proxy_up && host_ok=yes
+    guest_forward_up "$vm" && guest_ok=yes
+  fi
   relay_up && relay_ok=yes
   tunnel_alive "$vm" && tunnel_ok=yes
-  guest_forward_up "$vm" && guest_ok=yes
   cat <<EOF
 proxy status [$vm]
-  marker:              $state
-  host 127.0.0.1:${PROXY_PORT} (Clash): ${host_ok}
+  marker:              $state (port: ${port_note})
+  host 127.0.0.1:${port_note} (Clash): ${host_ok}
   relay 127.0.0.1:${RELAY_PORT} (SSRF fence): ${relay_ok}
   tunnel pid alive:    $tunnel_ok
   guest functional:    ${guest_ok} (data probe: absolute-form HTTP via listener)
@@ -487,8 +592,8 @@ EOF
     echo "  ⚠️  marker=present but path incomplete — run: proxy.sh ensure $vm"
     return 1
   fi
-  if [ "$state" = "absent" ] && [ "$tunnel_ok" = yes ]; then
-    echo "  ⚠️  marker=absent but tunnel still held — run: proxy.sh stop $vm"
+  if [ "$state" = "absent" ] && { [ "$tunnel_ok" = yes ] || [ "$relay_ok" = yes ]; }; then
+    echo "  ⚠️  marker=absent 但 tunnel/relay 仲喺度 — run: proxy.sh ensure $vm"
     return 1
   fi
   echo "  OK"
@@ -503,7 +608,7 @@ done
 cmd="${ARGS[0]:-}"; [ -n "$cmd" ] || usage
 set -- "${ARGS[@]:1}"
 case "$cmd" in
-  detect) cmd_detect ;;
+  marker) cmd_marker "${1:-}" "${2:-}" ;;
   ensure) cmd_ensure $WAIT_FLAG "${1:-}" ;;
   sync-env) cmd_sync_env "${1:-}" ;;
   status) cmd_status "${1:-}" ;;

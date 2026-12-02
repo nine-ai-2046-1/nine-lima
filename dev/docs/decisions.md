@@ -108,3 +108,39 @@ network (socket_vmnet needs root); `propagateProxyEnv` native path
 (rewrites to gateway address, unreachable with `hostLoopback: false`).
 
 **Related:** NIN-273, NIN-264, NIN-267, NIN-271, NIN-280, NIN-269.
+
+## D-005 — 2026-12-02 — Proxy port comes only from `--proxy`, never auto-detected
+
+**Decision:** The narrow proxy path's port is exclusively user-specified via
+`create-vm --proxy <port>` / `start-vm --proxy <port>` (integer 1–65535,
+port 7891 reserved for the SSRF relay). No probing of 7890 or any other
+port, no default, no fallback — anywhere in create/start/templates:
+
+- `proxy.sh detect` (the `nc -z 127.0.0.1 7890` probe) is **removed**;
+  replaced by `proxy.sh marker <present|absent> [port]`, called only from
+  create-vm/start-vm with the flag value.
+- The marker stores `port=<N>` alongside `present`; every consumer (relay
+  upstream, `ssh -R` guest listener, tunnel probe, converge's `PROXY_URL`,
+  sync-env's expected env, verify's guest URL + canary C) reads it from
+  there. `marker=present` without a valid port hard-fails anti-leak.
+- The template's `portForwards: guestPort` is rendered per invocation
+  (`__NIN273_PROXY_PORT__` placeholder); absent → block removed. Existing
+  instances get their `lima.yaml` patched before `limactl start`.
+- Without `--proxy` the marker is `absent`: direct outbound, all proxy
+  config removed (no stale state).
+
+**Rationale:** Issue Decision (2026-12-02) on NIN-273: auto-detection makes
+the guest's outbound path depend on a silent host-side probe (a listener on
+7890 — any process, not just Clash — would flip every VM into proxy mode);
+an explicit flag makes the path auditable and matches NIN-291's
+`start-vm --proxy <port>` contract (invalid port → clear failure, never a
+default).
+
+**Alternatives rejected:** keep `detect` with a port flag override
+(rejected: probe still decides when the flag is absent — violates "no
+auto-detect"); fixed guest-local listener port with only the host target
+parameterized (rejected: guest env would show a port the user never asked
+for; Lima would still auto-forward the fixed guest port to the host same
+port unless ignored — same rendering problem, less honest state).
+
+**Related:** NIN-273, NIN-291, D-004.

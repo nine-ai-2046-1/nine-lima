@@ -102,7 +102,15 @@ echo
 echo "═══ 6. Proxy narrow path (NIN-273) ═══"
 PROXY_SH="$SCRIPT_DIR/proxy.sh"
 PROXY_MARKER="$HOME/lima-shared/.proxy-state"
-GUEST_PROXY_URL="http://127.0.0.1:7890"
+# guest URL 嚟自 marker port（--proxy 傳入；冇 auto-detect、冇預設值）
+MSTATE="missing"
+MPORT=""
+GUEST_PROXY_URL=""
+if [ -f "$PROXY_MARKER" ]; then
+  MSTATE="$(head -1 "$PROXY_MARKER")"
+  MPORT="$(sed -n 's/^port=//p' "$PROXY_MARKER" | head -1)"
+  [ -n "$MPORT" ] && GUEST_PROXY_URL="http://127.0.0.1:${MPORT}"
+fi
 
 # 6.1 posture：只有新模板（hostLoopback: false）先至有窄路，舊模板 VM 跳過
 if grep -qE '^[[:space:]]*hostLoopback:[[:space:]]*false' "$HOME/.lima/$VM/lima.yaml" 2>/dev/null; then
@@ -114,19 +122,29 @@ else
 fi
 
 if [ "$NEW_TMPL" = 1 ]; then
-  # 6.2 marker
-  MSTATE="missing"
-  [ -f "$PROXY_MARKER" ] && MSTATE="$(head -1 "$PROXY_MARKER")"
+  # 6.2 marker（port 只可以嚟自 --proxy；present 必須帶合法 port）
   case "$MSTATE" in
-    present|absent) ok "marker: $MSTATE" ;;
-    *) bad "marker missing: $PROXY_MARKER (host 要先跑 proxy.sh detect)" ;;
+    present)
+      if printf '%s' "$MPORT" | grep -qE '^[1-9][0-9]{0,4}$' && [ "$MPORT" -le 65535 ]; then
+        ok "marker: present port=${MPORT}（用戶指定）"
+      else
+        bad "marker=present 但 port 唔啱：'$MPORT'（重跑 create-vm --proxy <port>）"
+      fi
+      ;;
+    absent) ok "marker: absent（direct outbound）" ;;
+    *) bad "marker missing: ${PROXY_MARKER}（host 要先跑 create-vm — marker 只由 --proxy flag 寫入）" ;;
   esac
 
-  # 6.3 四級路徑狀態（host Clash / relay / tunnel / guest data probe）
+  # 6.3 四級路徑狀態（present: host Clash / relay / tunnel / guest data probe；
+  #     absent: status 返0 = 冇 tunnel/relay 殘留，措辭要反映狀態）
   if bash "$PROXY_SH" status "$VM" >/dev/null 2>&1; then
-    ok "proxy path: host+relay+tunnel+guest data probe all functional"
+    if [ "$MSTATE" = "present" ]; then
+      ok "proxy path: host+relay+tunnel+guest data probe all functional"
+    else
+      ok "proxy path: absent — no tunnel/relay held (direct network)"
+    fi
   else
-    bad "proxy path incomplete（詳情: scripts/proxy.sh status $VM）"
+    bad "proxy path incomplete（詳情: scripts/proxy.sh status ${VM}）"
     bash "$PROXY_SH" status "$VM" || true
   fi
 
@@ -211,20 +229,27 @@ if [ "$NEW_TMPL" = 1 ]; then
     bad "canary A/B: 唔到 $VM 嘅 SSH forward port"
   fi
 
-  # 金絲雀 C：proxy 唔可以喺 LAN 面（host LAN IP:7890 必須 refused +
-  # host 端7890/7891必須只綁127.0.0.1）
+  # 金絲雀 C：proxy 唔可以喺 LAN 面（host LAN IP:<port> 必須 refused +
+  # host 端 <port>/7891 必須只綁127.0.0.1）。marker=absent 時 host冇我哋
+  # 開嘅 proxy listener — 只檢查 relay port 都冇非 loopback 綁定。
   LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || true)"
   if [ -n "$LAN_IP" ]; then
-    lcode="$(limactl shell "$VM" -- env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-      curl -s -o /dev/null -m 3 -w '%{http_code}' "http://${LAN_IP}:7890/" 2>/dev/null || true)"
-    if [ -z "$lcode" ]; then
-      bad "canary C: probe could not run (limactl shell failed)"
-    elif [ "$lcode" = "000" ]; then
-      ok "canary C: Clash not reachable via host LAN IP ($LAN_IP:7890 → 000)"
+    if [ "$MSTATE" = "present" ] && [ -n "$MPORT" ]; then
+      lcode="$(limactl shell "$VM" -- env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+        curl -s -o /dev/null -m 3 -w '%{http_code}' "http://${LAN_IP}:${MPORT}/" 2>/dev/null || true)"
+      if [ -z "$lcode" ]; then
+        bad "canary C: probe could not run (limactl shell failed)"
+      elif [ "$lcode" = "000" ]; then
+        ok "canary C: Clash not reachable via host LAN IP ($LAN_IP:$MPORT → 000)"
+      else
+        bad "canary C: Clash reachable via LAN IP (http_code=$lcode)"
+      fi
+      CHECK_PORTS="$MPORT 7891"
     else
-      bad "canary C: Clash reachable via LAN IP (http_code=$lcode)"
+      echo "  ⚪ SKIP: marker=absent — host 無 proxy listener，跳過 LAN probe"
+      CHECK_PORTS="7891"
     fi
-    for port in 7890 7891; do
+    for port in $CHECK_PORTS; do
       nonloop="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $9 !~ /127\.0\.0\.1/ {print $9}')"
       if [ -z "$nonloop" ]; then
         ok "bind check: $port loopback-only"

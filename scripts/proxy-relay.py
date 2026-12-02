@@ -3,7 +3,7 @@
 
 Topology (all host loopback):
 
-    guest 127.0.0.1:7890  --ssh -R-->  relay 127.0.0.1:7891  --filter-->  Clash 127.0.0.1:7890
+    guest 127.0.0.1:<port>  --ssh -R-->  relay 127.0.0.1:7891  --filter-->  Clash 127.0.0.1:<port>
 
 Why: an HTTP proxy lets the client ask the PROXY to connect to any target.
 Without a filter, a compromised guest could send

@@ -16,9 +16,12 @@ standing design and forbids exposing Clash on `0.0.0.0` or the LAN.
 - **Template posture**: `networkOpts.hostLoopback: false` (kills the three
   F-05 lateral paths), `propagateProxyEnv: false` (host env proxies would
   otherwise be rewritten to the now-unreachable gateway address), and an
-  explicit `portForwards` ignore for guest port 7890 (prevents Lima's
-  guest→host auto-forward from colliding with Clash on host 7890).
-- **Narrow path**: an SSH remote forward (`ssh -R 127.0.0.1:7890:
+  explicit `portForwards` ignore for the guest tunnel listener port
+  (prevents Lima's guest→host auto-forward from colliding with the host's
+  proxy port). The ignore entry is **rendered per invocation** from the
+  `--proxy` flag (`__NIN273_PROXY_PORT__` placeholder; no flag → block
+  removed) — Decision 2026-12-02: no hardcoded port.
+- **Narrow path**: an SSH remote forward (`ssh -R 127.0.0.1:<port>:
   127.0.0.1:7891`) over Lima's existing SSH channel, held by a detached
   host-side helper, landing on a **filtering relay** (`proxy-relay.py`,
   loopback-only) that forwards to Clash. The relay was added during apply:
@@ -28,9 +31,12 @@ standing design and forbids exposing Clash on `0.0.0.0` or the LAN.
   gets a listener on its own loopback only; the host side adds exactly one
   loopback-only listener (the relay) and one outbound SSH connection; no
   LAN exposure; no gateway path.
-- **Detection and persistence**: a host-side `proxy.sh` detects Clash on
-  `127.0.0.1:7890` at create/start, writes a marker into the read-only
-  shared mount (`~/lima-shared/.proxy-state`), and ensures (idempotently)
+- **Explicit port only — no auto-detect** (Decision 2026-12-02): the
+  host-side `proxy.sh` never probes for a proxy. `create-vm/start-vm
+  --proxy <port>` (1–65535, no default, invalid → clear failure) writes a
+  marker into the read-only
+  shared mount (`~/lima-shared/.proxy-state`, `present` + `port=<N>` or
+  `absent`), and ensures (idempotently)
   the reverse tunnel when present. With `--wait` it also **supervises**
   through boot — Lima's first-boot `loginctl terminate-user` kills SSH
   sessions (observed killing the tunnel ~11s in), so the supervisor

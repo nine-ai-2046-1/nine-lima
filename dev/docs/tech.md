@@ -39,11 +39,15 @@ Current settings as of this writing:
 - `networks: []` — no bridged/vmnet networks; NAT-only outbound.
 - `hostLoopback: false` — guest CANNOT reach Mac loopback/LAN/gateway;
   the Clash proxy is reached instead through a **narrow ssh -R path**
-  (NIN-273): guest `127.0.0.1:7890` (loopback-only listener) → dedicated
+  (NIN-273): guest `127.0.0.1:<port>` (loopback-only listener) → dedicated
   `ssh -R` → host filtering relay `127.0.0.1:7891` (SSRF fence: public
-  targets only) → Clash `127.0.0.1:7890`. `propagateProxyEnv: false`,
-  `portForwards: [{guestPort:7890, ignore:true}]`. Host helper:
-  `scripts/proxy.sh` (`detect|ensure|sync-env|status|stop`) +
+  targets only) → Clash `127.0.0.1:<port>`. `<port>` comes ONLY from
+  `create-vm --proxy <port>` (1-65535, no default, **no auto-detect** —
+  Decision 2026-12-02); without the flag the marker is `absent` (direct).
+  `propagateProxyEnv: false`,
+  `portForwards: [{guestPort:<port>, ignore:true}]` (rendered per flag;
+  block removed when absent). Host helper:
+  `scripts/proxy.sh` (`marker|ensure|sync-env|status|stop`) +
   `scripts/proxy-relay.py`; guest converge tool:
   `/usr/local/sbin/nine-lima-proxy-converge` (marker-driven, anti-leak).
   See guides/05 and design.md of `nin-273-clash-proxy-narrow-path`.

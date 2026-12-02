@@ -68,9 +68,9 @@ networkOpts:
   # 嚴格隔離（NIN-273 起為預設）：Guest 碰唔到 Mac 嘅127.0.0.1服務，
   # 亦經唔到 gateway（192.168.5.2）去任何 host port —— 審計 F-05 嘅
   # 橫向移動面全部封死。
-  # 本機 Clash 代理 (127.0.0.1:7890) 改經 ssh -R 窄路：
-  # guest 只可達自己127.0.0.1:7890 → host 過濾 relay(7891) → Clash(7890)。
-  # 見 scripts/proxy.sh（lima-cli create-vm 自動處理）。
+  # 本機 Clash 代理改經 ssh -R 窄路（port 由 --proxy 指定，冇預設值）：
+  # guest 只可達自己127.0.0.1:<port> → host 過濾 relay(7891) → Clash(<port>)。
+  # 見 scripts/proxy.sh（lima-cli create-vm --proxy <port> 處理，唔會探測）。
   hostLoopback: false
 
 # 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀

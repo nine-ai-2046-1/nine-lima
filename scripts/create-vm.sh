@@ -15,6 +15,9 @@ usage() {
   --cpus N           CPU 數
   --memory SIZE      記憶體，例如 4GiB
   --disk SIZE        磁碟 GiB（thin provisioning，實際佔用按需）
+  --proxy PORT       NIN-273: 全部 guest 出站經本機 proxy（1-65535 整數）
+                     冇預設值、冇 fallback、唔會 auto-detect（Decision
+                     2026-12-02）；唔傳 = direct outbound
   --skip-tts-skill   唔安裝 free-tts skill
 EOF
   exit 1
@@ -24,15 +27,35 @@ EOF
 case "$1" in -h|--help) usage ;; esac
 VM_NAME="$1"; shift
 CPUS=""; MEMORY=""; DISK=""; INSTALL_SKILL=1
+PROXY_GIVEN=0; PROXY_PORT_OPT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --cpus)           CPUS="$2"; shift 2 ;;
     --memory)         MEMORY="$2"; shift 2 ;;
     --disk)           DISK="$2"; shift 2 ;;
+    --proxy)
+      if [ $# -lt 2 ]; then
+        echo "❌ --proxy 需要一個 port（1-65535）" >&2
+        exit 1
+      fi
+      PROXY_GIVEN=1; PROXY_PORT_OPT="$2"; shift 2 ;;
     --skip-tts-skill) INSTALL_SKILL=0; shift ;;
     *) echo "❌ 未知選項: $1"; usage ;;
   esac
 done
+
+# NIN-273 (Decision 2026-12-02): --proxy 係唯一開關。invalid port 要clear
+# fail，冇 default、冇 fallback，而且必須喺任何 side effect（模板安裝、
+# marker 寫入、VM 建立）之前 fail。7891 係 relay 專用（proxy.sh marker
+# 都會再擋一次 — defence in depth）。
+if [ "$PROXY_GIVEN" = 1 ]; then
+  if ! printf '%s' "$PROXY_PORT_OPT" | grep -qE '^[1-9][0-9]{0,4}$' \
+    || [ "$PROXY_PORT_OPT" -gt 65535 ] || [ "$PROXY_PORT_OPT" = "7891" ]; then
+    echo "❌ --proxy 唔啱：'$PROXY_PORT_OPT' — 需要 1-65535 整數（7891 係 SSRF relay 專用）" >&2
+    echo "   冇預設值，唔會 fallback（Decision 2026-12-02）" >&2
+    exit 1
+  fi
+fi
 
 # limactl --memory/--disk 收 GiB 數字（--memory2 =2GiB，lima.yaml 寫
 # "memory = "%sGiB""），唔收 "2GiB" 字串（會報 must be a number）。
@@ -57,13 +80,13 @@ to_gib() {
 }
 if [ -n "$MEMORY" ]; then
   if ! MEMORY_GIB="$(to_gib "$MEMORY")"; then
-    echo "❌ --memory 格式唔啱：$MEMORY（用4GiB /4G /512MiB /2）" >&2
+    echo "❌ --memory 格式唔啱：${MEMORY}（用4GiB /4G /512MiB /2）" >&2
     exit 1
   fi
 fi
 if [ -n "$DISK" ]; then
   if ! DISK_GIB="$(to_gib "$DISK")"; then
-    echo "❌ --disk 格式唔啱：$DISK（用20GiB /20G /512MiB /20）" >&2
+    echo "❌ --disk 格式唔啱：${DISK}（用20GiB /20G /512MiB /20）" >&2
     exit 1
   fi
 fi
@@ -79,6 +102,11 @@ if ! command -v limactl >/dev/null 2>&1; then
 fi
 
 # 2) 目錄 + 安裝模板（若現有模板有改動會先備份）
+#    NIN-273: 模板含 portForwards 占位符 __NIN273_PROXY_PORT__（guest 嘅
+#    ssh -R listener port = 用戶 --proxy 嘅 port）。安裝時按 flag 渲染：
+#    present → 該 port（Lima 唔可以將 guest listener forward 到 host 同
+#    port —— host 該 port 係 Clash，會撞）；absent → 移除成個 block
+#    （冇 listener 需要保護，回復 Lima 預設 forward 行為）。
 mkdir -p "$HOME/.lima/_templates" "$HOME/lima-shared"
 TEMPLATE_DST="$HOME/.lima/_templates/hardened.yaml"
 TEMPLATE_SRC="$REPO_ROOT/templates/hardened.yaml"
@@ -86,23 +114,72 @@ if [ ! -f "$TEMPLATE_SRC" ]; then
   echo "❌ 咪有 $TEMPLATE_SRC"
   exit 1
 fi
-if [ -f "$TEMPLATE_DST" ] && ! cmp -s "$TEMPLATE_SRC" "$TEMPLATE_DST"; then
+RENDERED="$(mktemp)"
+if [ "$PROXY_GIVEN" = 1 ]; then
+  sed "s/__NIN273_PROXY_PORT__/${PROXY_PORT_OPT}/g" "$TEMPLATE_SRC" > "$RENDERED"
+else
+  # absent: 連占位符一齊移除 portForwards block（由占位行起，去到 ignore 行）
+  sed '/^# NIN273-PORTFORWARDS-START$/,/^# NIN273-PORTFORWARDS-END$/d' \
+    "$TEMPLATE_SRC" > "$RENDERED"
+fi
+if [ -f "$TEMPLATE_DST" ] && ! cmp -s "$RENDERED" "$TEMPLATE_DST"; then
   BAK="$TEMPLATE_DST.bak.$(date +%Y%m%d%H%M%S)"
   cp "$TEMPLATE_DST" "$BAK"
   echo "ℹ️  現有模板已備份: $BAK"
 fi
-cp "$TEMPLATE_SRC" "$TEMPLATE_DST"
-echo "✅ 模板已安裝: $TEMPLATE_DST"
+cp "$RENDERED" "$TEMPLATE_DST"
+rm -f "$RENDERED"
+echo "✅ 模板已安裝: $TEMPLATE_DST (proxy=$([ "$PROXY_GIVEN" = 1 ] && echo "present:${PROXY_PORT_OPT}" || echo absent))"
 limactl template validate "$TEMPLATE_DST"
 
-# 2.5) NIN-273: detect Clash → 寫 marker（必須喺 limactl start 之前，
-#      guest provisioning 要讀佢決定 proxy/direct）
+# 2.5) NIN-273: 寫 marker（唯一資訊來源 = --proxy flag，絕不探測 —
+#      Decision 2026-12-02）。必須喺 limactl start 之前，guest provisioning
+#      要讀佢決定 proxy/direct；已存在嘅 VM 同時 patch instance lima.yaml
+#      嘅 portForwards（instance 檔案喺建立時已 resolve，改模板唔會自動生效）。
 PROXY_SH="$SCRIPT_DIR/proxy.sh"
 if [ -f "$PROXY_SH" ]; then
-  bash "$PROXY_SH" detect
+  if [ "$PROXY_GIVEN" = 1 ]; then
+    bash "$PROXY_SH" marker present "$PROXY_PORT_OPT"
+  else
+    bash "$PROXY_SH" marker absent
+  fi
 else
   echo "❌ 咪有 $PROXY_SH" >&2
   exit 1
+fi
+INSTANCE_YAML="$HOME/.lima/$VM_NAME/lima.yaml"
+if [ -f "$INSTANCE_YAML" ]; then
+  if [ "$PROXY_GIVEN" = 1 ]; then
+    if grep -q '^portForwards:' "$INSTANCE_YAML"; then
+      # 原位替換 port 數字（保留 limactl 寫入嘅原本縮排）
+      awk -v p="$PROXY_PORT_OPT" '
+        /^portForwards:$/ { print; inf=1; next }
+        inf && /guestPort:/ { sub(/guestPort: [0-9]+/, "guestPort: " p); print; inf=0; next }
+        { print }
+      ' "$INSTANCE_YAML" > "$INSTANCE_YAML.tmp" && mv "$INSTANCE_YAML.tmp" "$INSTANCE_YAML"
+    else
+      printf '\nportForwards:\n  - guestPort: %s\n    ignore: true\n' \
+        "$PROXY_PORT_OPT" >> "$INSTANCE_YAML"
+    fi
+    echo "ℹ️  instance portForwards → guestPort: $PROXY_PORT_OPT ($INSTANCE_YAML)"
+    # Lima hostagent 讀 lima.yaml 喺 start 時 — running VM 嘅 patch 下次
+    # start 先生效（期間 hostagent 用舊 ignore，可能對 guest listener 嘅
+    # 新 port 嘗試 forward — bind 衝突只會係 log noise，tunnel 不受影響）。
+    if limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null \
+      | awk -v n="$VM_NAME" '$1==n {found=($2=="Running")} END{exit !found}'; then
+      echo "⚠️  VM 正在執行 — portForwards patch 下次 limactl start 先完全生效"
+    fi
+  else
+    if grep -q '^portForwards:' "$INSTANCE_YAML"; then
+      awk '
+        /^portForwards:$/ { inf=1; next }
+        inf && /guestPort:/ { next }
+        inf && /^[[:space:]]*ignore:/ { inf=0; next }
+        { print }
+      ' "$INSTANCE_YAML" > "$INSTANCE_YAML.tmp" && mv "$INSTANCE_YAML.tmp" "$INSTANCE_YAML"
+      echo "ℹ️  instance portForwards 已移除（marker=absent）($INSTANCE_YAML)"
+    fi
+  fi
 fi
 
 # 2.6) NIN-273: background ensure --wait —— 等 sshd 一出就即刻建 relay+tunnel，

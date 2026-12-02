@@ -122,6 +122,11 @@ def main() -> None:
     log(f"listening on 127.0.0.1:{LISTEN_PORT} (TEST FIXTURE, not Clash)")
     while True:
         client, addr = srv.accept()
+        # Log EVERY accepted connection (not just HTTP requests): a bare
+        # TCP probe (nc -z style auto-detect) connects without sending a
+        # request line — without this line such probes would be invisible,
+        # weakening the NIN-273 no-detect proof (zero connections = no probe).
+        log(f"connection from {addr[0]}:{addr[1]}")
         threading.Thread(target=handle, args=(client, addr), daemon=True).start()
 
 

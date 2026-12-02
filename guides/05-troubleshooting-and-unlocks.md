@@ -51,14 +51,15 @@ networkOpts:
 Guest 出站要用 host 唔使開 hostLoopback — 經一條 ssh -R 窄路：
 
 ```
-guest curl → 127.0.0.1:7890 (guest loopback, ssh -R 隧道)
+guest curl → 127.0.0.1:<port> (guest loopback, ssh -R 隧道)
            → host relay127.0.0.1:7891 (過濾 SSRF fence：只准公網目標)
-           → host Clash 127.0.0.1:7890
+           → host Clash 127.0.0.1:<port>
 ```
 
-- 有 Clash（`lima-cli proxy detect` → present）：全部出站自動經此路，斷咗
+- `create-vm <名> --proxy <port>`（1-65535，**冇預設值、唔 auto-detect**
+  — Decision 2026-12-02）：全部出站自動經此路，斷咗
   **大聲 fail 唔會靜默直連**（anti-leak）。
-- 冇 Clash（absent）：直連，零 proxy env 殘留。
+- 唔傳 `--proxy`（absent）：直連，零 proxy env 殘留。
 - 狀態/修復：`lima-cli proxy status|ensure|sync-env <名>`。
 
 ---

@@ -14,7 +14,7 @@ ARCH="$(uname -m)"
 case "$ARCH" in
   arm64)  ASSET="lima-${LIMA_VERSION}-Darwin-arm64.tar.gz" ;;
   x86_64) ASSET="lima-${LIMA_VERSION}-Darwin-x86_64.tar.gz" ;;
-  *) echo "❌ 唔支援嘅架構: $ARCH（只支援 Mac）"; exit 1 ;;
+  *) echo "❌ 唔支援嘅架構: ${ARCH}（只支援 Mac）"; exit 1 ;;
 esac
 
 BASE_URL="https://github.com/lima-vm/lima/releases/download/v${LIMA_VERSION}"

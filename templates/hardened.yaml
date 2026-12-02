@@ -5,16 +5,24 @@
 # 一鍵開箱（推薦）：只需要提供 VM 名稱
 #   ./scripts/create-vm.sh <vm-name>
 #
-# 或者手動：
-#   cp templates/hardened.yaml ~/.lima/_templates/hardened.yaml
+# 或者手動（必須渲染占位符，否則 limactl template validate 會失敗）：
+#   sed "s/__NIN273_PROXY_PORT__/<port>/g" templates/hardened.yaml > ~/.lima/_templates/hardened.yaml
+#   # 或者（direct，冇 proxy）：
+#   sed '/NIN273-PORTFORWARDS-START/,/NIN273-PORTFORWARDS-END/d' templates/hardened.yaml > ~/.lima/_templates/hardened.yaml
 #   limactl start template:hardened --name=<vm-name> --timeout 30m
+# （推薦一律用 scripts/create-vm.sh —佢會一並寫 marker）
+# 注意：上面第一個 sed 嘅 pattern 同占位符相同 — render 時會連註解一齊換，
+#       無傷大雅（註解只供人讀）。
 #
 # 本檔案會由 scripts/create-vm.sh 安裝到 ~/.lima/_templates/hardened.yaml
 #
 # NIN-273 (proxy): provisioning reads ~/lima-shared/.proxy-state, which
-# scripts/proxy.sh detect writes BEFORE limactl start. Using this template
-# without running proxy.sh detect first will fail provisioning on purpose
-# (anti-leak: never guess direct when the host may need VPN).
+# scripts/create-vm.sh writes from --proxy BEFORE limactl start (marker =
+# "present" + "port=<N>" when --proxy was given, "absent" otherwise).
+# There is NO auto-detect (Decision 2026-12-02): without the flag the
+# marker is absent and provisioning converges the guest to direct outbound.
+# Using this template without running create-vm.sh first will fail
+# provisioning on purpose (anti-leak: marker missing = never guess).
 #
 # Provision execution order (Lima 2.x, every boot, idempotent required):
 #   dependency (inside30-install-packages, BEFORE its default apt)
@@ -39,7 +47,8 @@ networkOpts:
   # 之前 hostLoopback: true 令 guest 可達 Mac loopback 全部 port、host LAN IP
   # 服務、以及其他 guest 嘅 forwarded ports（審計 F-05 橫向移動面）。
   # Clash proxy 改經 ssh -R 窄路（scripts/proxy.sh）：guest 只可達自己
-  # 127.0.0.1:7890 → host 過濾 relay(7891) → Clash(7890)，其餘全部封死。
+  # 127.0.0.1:<proxy-port> → host 過濾 relay(7891) → Clash(<proxy-port>)，
+  # 其餘全部封死。<proxy-port> 由 --proxy 指定（冇預設值、唔 auto-detect）。
   hostLoopback: false
 
 # 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀
@@ -65,11 +74,15 @@ containerd:
 #    guest 嘅 proxy 配置完全由 marker-driven converge 管理（見 provision）。
 propagateProxyEnv: false
 
-# 8. 端口轉發：唔好將 guest 127.0.0.1:7890（ssh -R 隧道 listener）
-#    自動 forward 到 host 7890 —— host 7890 係 Clash 自己，會撞 port。
+# 8. 端口轉發（NIN-273，由 create-vm.sh 按 --proxy 渲染）：
+#    guest 嘅 ssh -R 隧道 listener 就係用戶指定嘅 proxy port，唔可以被
+#    Lima 自動 forward 到 host 同 port —— host 該 port 係 Clash 自己，會撞。
+#    --proxy <port> → 占位符換成 <port>；冇 --proxy → 成個 block 移除。
+# NIN273-PORTFORWARDS-START
 portForwards:
-  - guestPort: 7890
+  - guestPort: __NIN273_PROXY_PORT__
     ignore: true
+# NIN273-PORTFORWARDS-END
 
 # 9. 自動安全更新：關閉 cloud-init 嘅 package upgrade。
 #    原因（NIN-273 時序）：cloud-init final stage 嘅
@@ -129,7 +142,6 @@ provision:
       MARKER="$MOUNT_PT/.proxy-state"
       APT_CONF=/etc/apt/apt.conf.d/99-nine-lima-proxy
       PROFILE_D=/etc/profile.d/99-nine-lima-proxy.sh
-      PROXY_URL="http://127.0.0.1:7890"
       ENV_START="#NIN273-PROXY-START"
       ENV_END="#NIN273-PROXY-END"
       WAIT_TRIES=90   # ~180s bound for tunnel establishment (first boot)
@@ -142,12 +154,24 @@ provision:
       }
 
       STATE="missing"
+      PROXY_PORT=""
+      PROXY_URL=""
       if [ -f "$MARKER" ]; then
         STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
+        PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
       fi
 
       case "$STATE" in
         present)
+          # NIN-273 (Decision 2026-12-02): port 嚟自 marker（--proxy 傳入），
+          # 冇預設值 — marker=present 但冇 port = config壞，anti-leak fail。
+          if ! printf '%s' "$PROXY_PORT" | grep -qE '^[1-9][0-9]{0,4}$' \
+            || [ "$PROXY_PORT" -gt 65535 ]; then
+            echo "NIN-273 ANTI-LEAK: marker=present 但 port 唔啱：'$PROXY_PORT'" >&2
+            echo "  喺 host 重跑 create-vm --proxy <port>（冇 auto-detect）" >&2
+            exit 1
+          fi
+          PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
           # apt：proxy-only，冇 direct fallback（Decision 1）
           printf 'Acquire::http::Proxy "%s";\nAcquire::https::Proxy "%s";\n' \
             "$PROXY_URL" "$PROXY_URL" > "$APT_CONF"
@@ -192,10 +216,10 @@ provision:
           done
           if [ "$ok" -ne 1 ]; then
             echo "NIN-273 ANTI-LEAK: marker=present but proxy path not functional after ~$((WAIT_TRIES * 2))s" >&2
-            echo "  host side: run proxy.sh ensure <vm>; check Clash 127.0.0.1:7890 and relay 127.0.0.1:7891" >&2
+            echo "  host side: run proxy.sh ensure <vm>; check Clash 127.0.0.1:${PROXY_PORT} and relay 127.0.0.1:7891" >&2
             exit 1
           fi
-          echo "nine-lima proxy converge: marker=present, path functional (HTTP $code via proxy)"
+          echo "nine-lima proxy converge: marker=present port=${PROXY_PORT}, path functional (HTTP $code via proxy)"
           ;;
         absent)
           remove_config
@@ -203,7 +227,7 @@ provision:
           ;;
         *)
           echo "NIN-273 ANTI-LEAK: marker file missing: $MARKER" >&2
-          echo "  run scripts/proxy.sh detect on the host first (use lima-cli create-vm)" >&2
+          echo "  run scripts/create-vm.sh on the host first（marker 只由 --proxy flag 寫入，冇 auto-detect）" >&2
           exit 1
           ;; 
       esac
@@ -265,14 +289,23 @@ provision:
         exit 1
       fi
       MARKER="$MOUNT_PT/.proxy-state"
-      PROXY_URL="http://127.0.0.1:7890"
       STATE="missing"
+      PROXY_PORT=""
+      PROXY_URL=""
       if [ -f "$MARKER" ]; then
         STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
+        PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
       fi
 
       NPM_PROXY_ARGS=()
       if [ "$STATE" = "present" ]; then
+        # NIN-273 (Decision 2026-12-02): port 嚟自 marker，冇預設值
+        if ! printf '%s' "$PROXY_PORT" | grep -qE '^[1-9][0-9]{0,4}$' \
+          || [ "$PROXY_PORT" -gt 65535 ]; then
+          echo "NIN-273 ANTI-LEAK: marker=present 但 port 唔啱：'$PROXY_PORT'" >&2
+          exit 1
+        fi
+        PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
         export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL"
         export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
         export no_proxy="127.0.0.1,localhost,::1" NO_PROXY="127.0.0.1,localhost,::1"
