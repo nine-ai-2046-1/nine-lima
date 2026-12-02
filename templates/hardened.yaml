@@ -1,7 +1,7 @@
 # ==================================================================== #
 # HARDENED Lima template — "預設全封鎖，遇到阻礙先逐樣解鎖"
 # Ready-to-use: Ubuntu + Node.js/npm/TypeScript + Python3/pip + Rust
-# (cargo/rustc) + opencode
+# (cargo/rustc) + git/gh + nine-gh (global ngh wrapper) + opencode
 #
 # 一鍵開箱（推薦）：只需要提供 VM 名稱
 #   ./scripts/create-vm.sh <vm-name>
@@ -257,7 +257,7 @@ provision:
           nodejs npm \
           python3 python3-pip python3-venv \
           rustc cargo rustfmt rust-clippy \
-          git curl ca-certificates unzip
+          git gh curl ca-certificates unzip
       }
       ok=0
       for i in 1 2 3; do
@@ -275,6 +275,103 @@ provision:
       command -v python3
       command -v cargo
       command -v rustc
+      command -v gh
+
+      # --- NIN-276: nine-gh clone + global ngh (build time, root) ---
+      # gh ships from the SAME signed Ubuntu repos as the rest of the
+      # toolchain (apt_install above - no new outbound host; signature
+      # verification satisfies the NIN-279 integrity-pin policy).
+      # nine-gh is cloned ONCE (git over HTTPS: TLS server auth + git's
+      # own content-hash check of every object) and never re-fetched, so
+      # a re-run is a converging no-op and a broken upstream commit
+      # cannot break an existing VM's boot. Proxy env comes ONLY from
+      # the marker (same contract as converge - NO auto-detect; the port
+      # is written by --proxy on the host).
+      NINE_GH_URL="https://github.com/nine-ai-2046-1/nine-gh"
+      NINE_GH_DIR="/opt/nine-gh"
+      MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
+      if [ -z "$MOUNT_PT" ]; then
+        echo "NIN-276: cannot locate lima-shared virtiofs mount in /etc/fstab" >&2
+        exit 1
+      fi
+      MARKER="$MOUNT_PT/.proxy-state"
+      if [ ! -f "$MARKER" ]; then
+        echo "NIN-276: marker missing: $MARKER (converge should have failed first)" >&2
+        exit 1
+      fi
+      STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
+      case "$STATE" in
+        present)
+          PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
+          if ! printf '%s' "$PROXY_PORT" | grep -qE '^[1-9][0-9]{0,4}$' \
+            || [ "$PROXY_PORT" -gt 65535 ]; then
+            echo "NIN-276 ANTI-LEAK: marker=present but port is bad: '$PROXY_PORT'" >&2
+            exit 1
+          fi
+          PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
+          export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL"
+          export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+          export no_proxy="127.0.0.1,localhost,::1"
+          export NO_PROXY="127.0.0.1,localhost,::1"
+          ;;
+        absent)
+          # direct outbound by design - no proxy env exported
+          ;;
+        *)
+          echo "NIN-276: unexpected marker state: '$STATE' (converge should have failed first)" >&2
+          exit 1
+          ;;
+      esac
+      # Fail loud, never hang: the clone is public; if it ever needs
+      # credentials, git must error immediately instead of prompting.
+      export GIT_TERMINAL_PROMPT=0
+      if [ -d "$NINE_GH_DIR/.git" ]; then
+        ORIGIN="$(git -C "$NINE_GH_DIR" remote get-url origin)"
+        if [ "$ORIGIN" != "$NINE_GH_URL" ]; then
+          echo "NIN-276: $NINE_GH_DIR origin is '$ORIGIN', expected '$NINE_GH_URL' - refusing to touch it" >&2
+          exit 1
+        fi
+        echo "nine-gh already cloned at $NINE_GH_DIR (converging no-op)"
+      else
+        if [ -e "$NINE_GH_DIR" ]; then
+          echo "NIN-276: $NINE_GH_DIR exists but is not a git clone - refusing to touch it" >&2
+          exit 1
+        fi
+        cloned=0
+        for i in 1 2 3; do
+          if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
+            clone "$NINE_GH_URL" "$NINE_GH_DIR"; then
+            cloned=1
+            break
+          fi
+          echo "nine-gh clone attempt $i failed, retrying in 10s..."
+          # path verified absent above, so this only removes the partial
+          # target our own failed clone just created
+          rm -rf "$NINE_GH_DIR"
+          sleep 10
+        done
+        if [ "$cloned" != 1 ]; then
+          echo "NIN-276: git clone of nine-gh failed on the configured path (no direct fallback by design)" >&2
+          exit 1
+        fi
+      fi
+      # Git's ownership guard (safe.directory): the clone is root-owned
+      # (0755 - the guest user CANNOT write it, so the threat the guard
+      # exists for, user-writable repos injecting config/hooks, does not
+      # apply here), yet every account must be able to run git on the
+      # mandated clone (verify-vm checks it as the unprivileged user).
+      # Idempotent: added only when absent.
+      if ! git config --system --get-all safe.directory 2>/dev/null \
+        | grep -qxF "$NINE_GH_DIR"; then
+        git config --system --add safe.directory "$NINE_GH_DIR"
+      fi
+      # Global for every account: /usr/local/bin is on the default PATH
+      # (guest user AND root), no shell-profile edits, no runtime sudo.
+      # Re-copied every boot = converging no-op.
+      install -m 0755 "$NINE_GH_DIR/ngh" /usr/local/bin/ngh
+      # Self-verify - the bare usage path needs NO gh authentication.
+      command -v ngh
+      ngh >/dev/null
 
       # 系統更新（取代 upgradePackages；喺 proxy config 寫好之後先跑）
       apt-get upgrade -y -q -o Acquire::Retries=10 || true

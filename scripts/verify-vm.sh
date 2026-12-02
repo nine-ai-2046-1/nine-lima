@@ -41,6 +41,13 @@ check_cmd cargo    'cargo --version'
 check_cmd rustc    'rustc --version'
 check_cmd opencode 'opencode --version'
 check_cmd git      'git --version'
+# NIN-276: GitHub CLI (apt, signed Ubuntu repos), the nine-gh clone and
+# the global ngh wrapper. Bare `ngh` prints its usage and exits 0 with NO
+# gh auth; the wrapper's actual gh delegation needs a logged-in account
+# (deferred to the auth issue - nothing here requires credentials).
+check_cmd gh      'gh --version'
+check_cmd ngh     'command -v ngh >/dev/null && ngh >/dev/null && echo "ngh present, runnable (usage path, unauthenticated)"'
+check_cmd nine-gh 'git -C /opt/nine-gh remote get-url origin'
 
 # Section 2 retired by NIN-279 (free-tts/edge-tts checks removed); the
 # remaining section numbers are unchanged so existing "section 6/7"

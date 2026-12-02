@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-02 (NIN-274: build-time Rust toolchain + global TypeScript added to template/verify; NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
+Last updated: 2026-12-02 (NIN-276: gh + nine-gh clone + global `ngh` added to template/verify; NIN-274: build-time Rust toolchain + global TypeScript added to template/verify; NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
 
 ## Security audit
 
@@ -64,10 +64,17 @@ Current settings as of this writing:
   stage, AFTER proxy converge (no direct-first window).
 - Provisioning (system): converge proxy config FIRST, then install nodejs,
   npm, python3, pip, venv, **rustc, cargo, rustfmt, clippy (NIN-274 —
-  signed Ubuntu repos, no rustup, no new outbound host)**, git, curl,
-  ca-certificates, unzip from official
+  signed Ubuntu repos, no rustup, no new outbound host)**, git, **gh
+  (NIN-276 — Ubuntu universe `2.46.0`, same signed repos, no new
+  outbound host)**, curl, ca-certificates, unzip from official
   Ubuntu signed repos only; **single path** — proxy when marker=present
   (retry only, no direct fallback, loud failure), direct when absent.
+  NIN-276 also clones `nine-gh` → `/opt/nine-gh` ONCE at build time
+  (marker-derived proxy env, no auto-detect; `safe.directory` granted
+  for that root-owned path so every account can git-operate on it) and
+  installs the `ngh` gh-wrapper to `/usr/local/bin/ngh` (global —
+  default PATH for all accounts, mode 0755, no runtime sudo; re-run =
+  converging no-op).
 - Provisioning (user): installs `@opencode/cli` **and `typescript` (NIN-274
   — global `tsc` at build time)** globally via npm (no version
   pin), self-verifies (`opencode --version`, `tsc --version`); proxy env
@@ -125,8 +132,9 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   by NIN-279 (2026-12-02)**: template install, `create-vm.sh` skill
   download and `verify-vm.sh` checks all removed; proven on a fresh VM
   (`nin279-test`: no edge-tts / skill / venv, verification green).
-- No Tailscale yet (NIN-266); `ngh`/`linear` CLI missing in guest
-  (NIN-276/277).
+- No Tailscale yet (NIN-266); `linear` CLI missing in guest
+  (NIN-277) — `ngh` landed with NIN-276 (`/usr/local/bin/ngh`,
+  clone at `/opt/nine-gh`).
 
 ## Evidence / test VMs
 

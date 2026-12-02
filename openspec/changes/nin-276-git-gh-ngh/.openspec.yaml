@@ -1,0 +1,7 @@
+schema: spec-driven
+created: 2026-12-02
+goal: "Fresh VM nin276-test proves git/gh versions, the nine-gh clone at
+  /opt/nine-gh, and global ngh on PATH with an unauthenticated usage
+  invocation, verify-vm green (32 checks), both template renders validate,
+  no port auto-detect introduced, github.com reached only via the proven
+  marker-driven proxy path"

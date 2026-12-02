@@ -96,7 +96,8 @@ git clone https://github.com/user/repo.git
 | **Python 3** | `python3 --version` | `3.14.8` | Ubuntu 官方倉庫 |
 | **Pip 3** | `pip3 --version` | `26.1.2` | Ubuntu 官方倉庫 |
 | **Git** | `git --version` | `2.55.0` | Ubuntu 官方倉庫 |
-| **GitHub CLI**| `gh --version` | `2.103.3` | GitHub 官方 GPG 倉庫 |
+| **GitHub CLI**| `gh --version` | `2.46.0` | Ubuntu 官方簽名倉庫（NIN-276，universe — 非 GitHub GPG 倉庫） |
+| **ngh（gh 包裝器）** | `ngh` | `f8bd042`（nine-gh main） | GitHub clone 至 `/opt/nine-gh`，全局安裝 `/usr/local/bin/ngh`（NIN-276） |
 | **Rust 語言** | `rustc --version`| `1.97.1` | Ubuntu 官方簽名倉庫（NIN-274，非 Rustup） |
 | **Cargo 工具**| `cargo --version`| `1.97.1` | Ubuntu 官方簽名倉庫（NIN-274，非 Rustup） |
 | **Vim 編輯器**| `vim --version` | `9.2` | Ubuntu 官方倉庫 |
