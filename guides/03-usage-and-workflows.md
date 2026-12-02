@@ -98,6 +98,7 @@ git clone https://github.com/user/repo.git
 | **Git** | `git --version` | `2.55.0` | Ubuntu 官方倉庫 |
 | **GitHub CLI**| `gh --version` | `2.46.0` | Ubuntu 官方簽名倉庫（NIN-276，universe — 非 GitHub GPG 倉庫） |
 | **ngh（gh 包裝器）** | `ngh` | `f8bd042`（nine-gh main） | GitHub clone 至 `/opt/nine-gh`，全局安裝 `/usr/local/bin/ngh`（NIN-276） |
+| **Linear CLI** | `linear --version` | `0.1.0` | GitHub clone 至 `/opt/linear-cli` + 由源碼 build（npm ci + tsc），全局 symlink `/usr/local/bin/linear`（NIN-277；未認證 — auth 延後） |
 | **Rust 語言** | `rustc --version`| `1.97.1` | Ubuntu 官方簽名倉庫（NIN-274，非 Rustup） |
 | **Cargo 工具**| `cargo --version`| `1.97.1` | Ubuntu 官方簽名倉庫（NIN-274，非 Rustup） |
 | **Vim 編輯器**| `vim --version` | `9.2` | Ubuntu 官方倉庫 |

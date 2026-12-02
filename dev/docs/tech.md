@@ -74,7 +74,14 @@ Current settings as of this writing:
   for that root-owned path so every account can git-operate on it) and
   installs the `ngh` gh-wrapper to `/usr/local/bin/ngh` (global —
   default PATH for all accounts, mode 0755, no runtime sudo; re-run =
-  converging no-op).
+  converging no-op). NIN-277 likewise clones `linear-cli` →
+  `/opt/linear-cli` ONCE (same fail-loud contract), then installs it
+  FROM SOURCE per its README: `npm ci` (lockfile sha512-pinned deps,
+  only when `node_modules` is absent — re-run needs no network),
+  `npm run build` (local tsc) and `ln -sfn` the built entry to
+  `/usr/local/bin/linear` (symlink — relative ESM imports break if
+  copied); self-verifies with the auth-independent `linear --version`
+  (auth deliberately deferred — NIN-277 does not authenticate).
 - Provisioning (user): installs `@opencode/cli` **and `typescript` (NIN-274
   — global `tsc` at build time)** globally via npm (no version
   pin), self-verifies (`opencode --version`, `tsc --version`); proxy env
@@ -132,9 +139,10 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   by NIN-279 (2026-12-02)**: template install, `create-vm.sh` skill
   download and `verify-vm.sh` checks all removed; proven on a fresh VM
   (`nin279-test`: no edge-tts / skill / venv, verification green).
-- No Tailscale yet (NIN-266); `linear` CLI missing in guest
-  (NIN-277) — `ngh` landed with NIN-276 (`/usr/local/bin/ngh`,
-  clone at `/opt/nine-gh`).
+- No Tailscale yet (NIN-266); `linear` CLI **now ships in guest**
+  (NIN-277: clone at `/opt/linear-cli`, global `/usr/local/bin/linear`,
+  auth deferred — no credentials in the image); `ngh` landed with
+  NIN-276 (`/usr/local/bin/ngh`, clone at `/opt/nine-gh`).
 
 ## Evidence / test VMs
 

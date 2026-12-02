@@ -48,6 +48,13 @@ check_cmd git      'git --version'
 check_cmd gh      'gh --version'
 check_cmd ngh     'command -v ngh >/dev/null && ngh >/dev/null && echo "ngh present, runnable (usage path, unauthenticated)"'
 check_cmd nine-gh 'git -C /opt/nine-gh remote get-url origin'
+# NIN-277: Linear CLI built from source (clone + npm ci + tsc + symlink to
+# /usr/local/bin/linear). `linear --version` is the auth-independent smoke —
+# it proves install + invocability WITHOUT any Linear credentials (auth is
+# deferred to the auth issue); `linear me` would fail rc=2 AUTH_REQUIRED by
+# design until then.
+check_cmd linear    'linear --version'
+check_cmd linear-cli 'git -C /opt/linear-cli remote get-url origin'
 
 # Section 2 retired by NIN-279 (free-tts/edge-tts checks removed); the
 # remaining section numbers are unchanged so existing "section 6/7"

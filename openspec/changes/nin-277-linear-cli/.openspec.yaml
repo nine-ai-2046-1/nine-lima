@@ -1,0 +1,9 @@
+schema: spec-driven
+created: 2026-12-02
+goal: "Fresh VM nin277-test proves the linear-cli repo cloned at build
+  time to /opt/linear-cli, `linear` on PATH from a non-login shell,
+  `linear --version` rc=0 without credentials, `linear me` failing with
+  AUTH_REQUIRED (rc=2) proving auth is deferred, verify-vm green (34
+  checks), both template renders validate, no port auto-detect
+  introduced, github.com reached only via the proven marker-driven
+  proxy path"

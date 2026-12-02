@@ -1,7 +1,8 @@
 # ==================================================================== #
 # HARDENED Lima template — "預設全封鎖，遇到阻礙先逐樣解鎖"
 # Ready-to-use: Ubuntu + Node.js/npm/TypeScript + Python3/pip + Rust
-# (cargo/rustc) + git/gh + nine-gh (global ngh wrapper) + opencode
+# (cargo/rustc) + git/gh + nine-gh (global ngh wrapper) + linear-cli
+# (global linear) + opencode
 #
 # 一鍵開箱（推薦）：只需要提供 VM 名稱
 #   ./scripts/create-vm.sh <vm-name>
@@ -372,6 +373,92 @@ provision:
       # Self-verify - the bare usage path needs NO gh authentication.
       command -v ngh
       ngh >/dev/null
+
+      # --- NIN-277: linear-cli clone + global linear (build time, root) ---
+      # TypeScript/Node CLI installed FROM SOURCE exactly per its README
+      # (clone -> npm ci -> npm run build -> symlink the dist entry point).
+      # Same contract as the NIN-276 block above: marker-driven proxy env
+      # (already exported by that block in THIS script run — port comes
+      # ONLY from the marker written by --proxy, NO auto-detect; absent =
+      # direct outbound), GIT_TERMINAL_PROMPT=0 (fail loud, never hang),
+      # clone ONCE with an origin check (re-run = converging no-op, so a
+      # broken upstream commit cannot break an existing VM's boot).
+      # Auth is OUT OF SCOPE for NIN-277 — only the auth-independent
+      # `linear --version` smoke runs here; login happens later with the
+      # user. Integrity: npm ci enforces package-lock.json's sha512
+      # integrity hashes for all 102 dependencies (registry.npmjs.org —
+      # already used by this template, no new outbound host beyond the
+      # issue-mandated github.com clone).
+      LINEAR_CLI_URL="https://github.com/nine-ai-2046-1/linear-cli"
+      LINEAR_CLI_DIR="/opt/linear-cli"
+      export GIT_TERMINAL_PROMPT=0
+      if [ -d "$LINEAR_CLI_DIR/.git" ]; then
+        ORIGIN="$(git -C "$LINEAR_CLI_DIR" remote get-url origin)"
+        if [ "$ORIGIN" != "$LINEAR_CLI_URL" ]; then
+          echo "NIN-277: $LINEAR_CLI_DIR origin is '$ORIGIN', expected '$LINEAR_CLI_URL' - refusing to touch it" >&2
+          exit 1
+        fi
+        echo "linear-cli already cloned at $LINEAR_CLI_DIR (converging no-op)"
+      else
+        if [ -e "$LINEAR_CLI_DIR" ]; then
+          echo "NIN-277: $LINEAR_CLI_DIR exists but is not a git clone - refusing to touch it" >&2
+          exit 1
+        fi
+        cloned=0
+        for i in 1 2 3; do
+          if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
+            clone "$LINEAR_CLI_URL" "$LINEAR_CLI_DIR"; then
+            cloned=1
+            break
+          fi
+          echo "linear-cli clone attempt $i failed, retrying in 10s..."
+          # path verified absent above, so this only removes the partial
+          # target our own failed clone just created
+          rm -rf "$LINEAR_CLI_DIR"
+          sleep 10
+        done
+        if [ "$cloned" != 1 ]; then
+          echo "NIN-277: git clone of linear-cli failed on the configured path (no direct fallback by design)" >&2
+          exit 1
+        fi
+      fi
+      # Git ownership guard (safe.directory): same reasoning as
+      # /opt/nine-gh — root-owned 0755, guest user cannot write it, yet
+      # verify-vm checks the clone as the unprivileged user. Idempotent.
+      if ! git config --system --get-all safe.directory 2>/dev/null \
+        | grep -qxF "$LINEAR_CLI_DIR"; then
+        git config --system --add safe.directory "$LINEAR_CLI_DIR"
+      fi
+      # Locked dependency install — skipped when node_modules already
+      # exists (re-provision needs NO network for this step). --include=dev
+      # is explicit: the build runs tsc, which is a devDependency.
+      if [ ! -d "$LINEAR_CLI_DIR/node_modules" ]; then
+        npm_ok=0
+        for i in 1 2 3; do
+          if (cd "$LINEAR_CLI_DIR" && npm ci --no-audit --no-fund --include=dev); then
+            npm_ok=1
+            break
+          fi
+          echo "npm ci attempt $i failed, retrying in 10s..."
+          sleep 10
+        done
+        if [ "$npm_ok" != 1 ]; then
+          echo "NIN-277: npm ci failed on the configured path (no direct fallback by design)" >&2
+          exit 1
+        fi
+      fi
+      # Build from source (local tsc, no network) and converge the global
+      # entry point. Symlink, NOT copy: dist/bin/linear.js imports its
+      # siblings relatively (../cli/app.js), so a copy in /usr/local/bin
+      # would break — this is also exactly what upstream's
+      # scripts/install-global.sh does (ln -sfn). Re-run = converging
+      # no-op (rebuild + re-link).
+      (cd "$LINEAR_CLI_DIR" && npm run build)
+      ln -sfn "$LINEAR_CLI_DIR/dist/bin/linear.js" /usr/local/bin/linear
+      # Self-verify - the version path needs NO Linear authentication
+      # (NIN-277: auth deferred to the auth issue).
+      command -v linear
+      linear --version
 
       # 系統更新（取代 upgradePackages；喺 proxy config 寫好之後先跑）
       apt-get upgrade -y -q -o Acquire::Retries=10 || true
