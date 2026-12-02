@@ -336,6 +336,77 @@ provision:
       fi
       echo "NIN-266: Tailscale authenticated and running"
 
+  # --- Stage B.6: data — Tailscale inbound-only guest firewall -------------
+  # The guest may receive new connections from same-account Tailscale peers,
+  # but must not originate a new connection to a peer address. Matching by
+  # destination address (rather than tailscale0 alone) preserves conntracked
+  # replies on the same interface and covers both Tailscale address families.
+  - mode: data
+    path: /usr/local/sbin/nine-lima-tailscale-inbound-only
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # NIN-270: idempotently enforce Tailscale peer-destination directionality.
+      # Tailscale address ranges:
+      #   IPv4 100.64.0.0/10 and IPv6 fd7a:115c:a1e0::/48, per the official
+      #   Tailscale reserved-addresses documentation. Quad100 local services
+      #   (100.100.100.100 and fd7a:115c:a1e0::53) are deliberately exempt.
+      set -euo pipefail
+
+      TABLE=nine_lima_tailscale
+      RULE_FILE="$(mktemp)"
+      trap 'rm -f "$RULE_FILE"' EXIT INT TERM HUP
+
+      if nft list table inet "$TABLE" >/dev/null 2>&1; then
+        printf 'flush table inet %s\n' "$TABLE" >> "$RULE_FILE"
+      fi
+      cat >> "$RULE_FILE" <<EOF
+      table inet $TABLE {
+        chain output {
+          type filter hook output priority filter; policy accept;
+
+          # Device-local Tailscale DNS/management services are not peers.
+          ip daddr 100.100.100.100 counter accept
+          ip6 daddr fd7a:115c:a1e0::53 counter accept
+
+          # Replies to inbound peer connections are established/related.
+          ip daddr 100.64.0.0/10 ct state established,related counter accept
+          ip6 daddr fd7a:115c:a1e0::/48 ct state established,related counter accept
+
+          # Reject every other peer-destined locally originated packet. This
+          # includes NEW and prevents malformed/untracked packets bypassing
+          # the directional rule.
+          ip daddr 100.64.0.0/10 counter reject with icmpx type port-unreachable
+          ip6 daddr fd7a:115c:a1e0::/48 counter reject with icmpx type port-unreachable
+        }
+      }
+      EOF
+
+      nft -f "$RULE_FILE"
+      echo "NIN-270 effective policy: accept peer replies; reject new/untracked peer output; IPv4 100.64.0.0/10; IPv6 fd7a:115c:a1e0::/48; Quad100 exempt"
+      nft list chain inet "$TABLE" output
+
+  - mode: data
+    path: /etc/systemd/system/nine-lima-tailscale-inbound-only.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Nine Lima Tailscale inbound-only output policy
+      DefaultDependencies=no
+      Wants=network-pre.target
+      After=network-pre.target
+      Before=tailscaled.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/nine-lima-tailscale-inbound-only
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
   # --- Stage C: system — 先收斂，後 apt（單一路徑，只 retry 唔 fallback）---
   - mode: system
     script: |
@@ -406,7 +477,7 @@ provision:
           python3 python3-pip python3-venv \
           rustc cargo rustfmt rust-clippy \
           git gh curl ca-certificates unzip \
-          cron tailscale tailscale-archive-keyring
+          cron nftables tailscale tailscale-archive-keyring
       }
       ok=0
       for i in 1 2 3; do
@@ -456,6 +527,18 @@ provision:
       command -v tailscaled
       systemctl is-active tailscaled
       systemctl is-enabled tailscaled
+
+      # --- NIN-270: Tailscale inbound-only firewall (root, every boot) ---
+      # nftables is installed above. The dedicated table matches destination
+      # ranges, not only an interface: established replies remain allowed on
+      # tailscale0 while fresh peer-destined output is rejected. Applying this
+      # before authentication makes the policy active even when Tailscale is
+      # still NeedsLogin; the unit reapplies the idempotent script on every boot.
+      systemctl daemon-reload
+      systemctl enable --now nine-lima-tailscale-inbound-only.service
+      systemctl is-active nine-lima-tailscale-inbound-only.service
+      systemctl is-enabled nine-lima-tailscale-inbound-only.service
+      nft list table inet nine_lima_tailscale >/dev/null
 
       # --- NIN-276: nine-gh clone + global ngh (build time, root) ---
       # gh ships from the SAME signed Ubuntu repos as the rest of the

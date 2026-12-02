@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-02
+goal: "Enforce Tailscale inbound-only output directionality with persistent nftables IPv4/IPv6 rules, prove unauthenticated and synthetic behavior on a disposable VM, and defer one explicit real-key peer proof to a human."

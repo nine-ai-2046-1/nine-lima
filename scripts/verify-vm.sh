@@ -69,6 +69,11 @@ check_cmd cron-daemon 'systemctl is-active cron | grep -qx active && systemctl i
 check_cmd tailscale 'tailscale version | head -n1'
 check_cmd tailscaled-daemon 'systemctl is-active tailscaled | grep -qx active && systemctl is-enabled tailscaled | grep -qx enabled && echo "tailscaled active+enabled"'
 check_cmd tailscale-auth-state 'out="$(tailscale status --json 2>/dev/null || true)"; state="$(printf "%s" "$out" | python3 -c '\''import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))'\'' 2>/dev/null)" || exit 1; [ -n "$state" ] && printf "%s\n" "${state} (authentication is intentionally not required by generic verification)"'
+# NIN-270: this directional policy is deterministic and MUST be active before
+# authentication. These checks are read-only; NeedsLogin remains accepted.
+check_cmd nftables 'nft --version'
+check_cmd tailscale-inbound-only-service 'systemctl is-active nine-lima-tailscale-inbound-only.service | grep -qx active && systemctl is-enabled nine-lima-tailscale-inbound-only.service | grep -qx enabled && echo "Tailscale inbound-only policy active+enabled"'
+check_cmd tailscale-inbound-only-rules 'rules="$(sudo -n nft list chain inet nine_lima_tailscale output 2>/dev/null)" || exit 1; printf "%s\n" "$rules" | grep -Eq "ip daddr 100[.]64[.]0[.]0/10 ct state established,related .* accept" && printf "%s\n" "$rules" | grep -Eq "ip daddr 100[.]64[.]0[.]0/10 .* reject" && printf "%s\n" "$rules" | grep -Eq "ip6 daddr fd7a:115c:a1e0::/48 ct state established,related .* accept" && printf "%s\n" "$rules" | grep -Eq "ip6 daddr fd7a:115c:a1e0::/48 .* reject" && echo "reply accepts + peer-output rejects present for IPv4 and IPv6"'
 
 # Section 2 retired by NIN-279 (free-tts/edge-tts checks removed); the
 # remaining section numbers are unchanged so existing "section 6/7"

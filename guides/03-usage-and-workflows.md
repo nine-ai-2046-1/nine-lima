@@ -137,6 +137,62 @@ it is reusable or if any command exposed it. This human proof is distinct from
 agent-side install/fake-key tests; true account-authenticated success remains
 unclaimed until a human performs these checks.
 
+### Tailscale inbound-only policy (NIN-270)
+
+The guest has an nftables OUTPUT policy dedicated to Tailscale destinations. It
+allows conntrack `established,related` replies, then rejects other output to
+peer addresses in IPv4 `100.64.0.0/10` and IPv6 `fd7a:115c:a1e0::/48`.
+Tailscale's documented device-local Quad100 endpoints remain allowed. The
+policy applies by destination range rather than by interface, is active before
+real authentication, and is not an input firewall. It therefore permits an
+authorized remote peer to initiate a VM connection while blocking a VM process
+from initiating one to that peer. Public internet and loopback are outside the
+table's matches. LAN blocking and public exposure remain owned by NIN-271 and
+NIN-272 respectively.
+
+Auth-independent checks are:
+
+```bash
+limactl shell <name> -- sudo systemctl is-active \
+  nine-lima-tailscale-inbound-only.service
+limactl shell <name> -- sudo systemctl is-enabled \
+  nine-lima-tailscale-inbound-only.service
+limactl shell <name> -- sudo nft list chain \
+  inet nine_lima_tailscale output
+```
+
+For the sole **human real-key inbound/outbound Tailscale peer proof**, use two
+machines authenticated to the same tailnet. First record the VM addresses,
+start an explicit test service in the VM, and have the other device reach it:
+
+```bash
+VM_TS4="$(limactl shell <name> -- tailscale ip -4)"
+limactl shell <name> -- sh -lc 'python3 -m http.server 8123 --bind 0.0.0.0'
+# In another terminal on the same-account peer:
+curl --fail --max-time 5 "http://${VM_TS4}:8123/"
+```
+
+On the peer, start a test HTTP service bound only to the peer's Tailscale
+address (replace the placeholders with the peer address and a chosen port),
+then from the VM prove fresh output fails:
+
+```bash
+# Run on the peer:
+python3 -m http.server <PEER-PORT> --bind <PEER-TS-IP>
+
+# Run on the Mac through the VM:
+limactl shell <name> -- curl --noproxy '*' --max-time 5 \
+  "http://<PEER-TS-IP>:<PEER-PORT>/"
+```
+
+The first curl must succeed. The second must not succeed; a connection refused
+or unreachable result caused by the local reject is expected. Repeat the
+negative test with the peer's `fd7a:115c:a1e0::/48` address when IPv6 is
+available. Stop the temporary services afterward. Do not treat ACL failure or
+an unauthenticated peer as proof: the positive same-account check must pass
+first. This real transport proof remains human-invoked; no account key is
+stored in this repository.
+
 ## 六、 Cron scheduling (NIN-278)
 
 The VM ships `cron` as a **template contract**, not image luck: the

@@ -158,9 +158,15 @@ create-vm does not claim authenticated success. If the daemon is already
 `Running`, a later create-vm discards the newly supplied key without a
 second `tailscale up`.
 
-This issue wires installation/autostart/auth only. Directional isolation, LAN
-blocking, and no-public-exposure policy are implemented and proven by the
-sibling policy issues, not by this option.
+NIN-270 adds the directional firewall independently of authentication. A
+root-owned nftables policy accepts conntrack `established,related` replies to
+Tailscale peers and rejects new or otherwise untrusted output to
+`100.64.0.0/10` and `fd7a:115c:a1e0::/48`. The documented device-local
+Quad100 endpoints remain allowed. The dedicated
+`nine-lima-tailscale-inbound-only.service` is active and enabled even while a
+no-key VM reports `NeedsLogin`; `lima-cli verify-vm` checks the effective rules
+read-only. This table does not add NIN-271 LAN blocking or NIN-272 public-port
+exposure controls.
 
 ---
 
