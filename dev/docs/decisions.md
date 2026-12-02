@@ -42,9 +42,14 @@ follows (reviewer ruling, GrokBot同學, 2026-12-01):
 1. Skill-download integrity (F-01) → folded into **NIN-279**.
 2. Template three-way drift check (F-02) → **new sibling issue under
    NIN-260** (owner confirmed 2026-12-01): warn/fail when a running VM's
-   `lima.yaml` differs from the repo template.
-3. Docs/verify consistency (F-16) → folded into **NIN-279 +
-   `verify-vm.sh`**.
+   `lima.yaml` differs from the repo template. *(Realised as **NIN-280**.)*
+3. Docs/verify consistency (F-16) → ~~folded into **NIN-279 +
+   `verify-vm.sh`**~~ **corrected per review 2026-12-01, applied
+   2026-12-02**: the guides-vs-reality contradiction about
+   `hostLoopback: false` belongs with **NIN-273** (intended network end
+   state) and **NIN-264** (verify must enforce the posture, not print it).
+   **NIN-279 keeps only**: remove free-tts/edge-tts, update `verify-vm.sh`
+   so it no longer requires them (F-13), and skill-download pinning (F-01).
 4. Detection/monitoring (F-18) → **deferred residual risk**, no issue.
 5. Lima pin widening (F-03) → **accepted residual risk**, documented under
    **NIN-269**; revisit only if the pin proves unsafe.

@@ -1,13 +1,16 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-01 (NIN-263 audit completed)
+Last updated: 2026-12-02 (NIN-263 rework: audit refreshed to current branch + extended to NIN-273 machinery)
 
 ## Security audit
 
 The full security and risk audit for this branch lives in
 [audit-security-risk-2026-12-01.md](audit-security-risk-2026-12-01.md)
-(18 findings, severities, evidence, issue mapping, residual risk). Read it
-before changing network posture, provisioning, or the template.
+(26 findings — F-01..F-18 from the 2026-12-01 pass, F-19..F-26 added by
+the 2026-12-02 rework covering the NIN-273 proxy machinery — severities,
+evidence, issue mapping, residual risk, Appendices A/B with the exact
+commands). Read it before changing network posture, provisioning, or the
+template.
 
 ## What this project is
 
@@ -22,7 +25,7 @@ installs the toolchain, and verifies the result.
 | `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `verify-vm`, `proxy` |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
 | `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy (ensure + guest converge + sync-env), optional free-tts skill, runs verification |
-| `scripts/proxy.sh` | NIN-273 host helper: `detect` marker / `ensure` relay+tunnel / `sync-env` env carriers / `status` / `stop` |
+| `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
 | `scripts/verify-vm.sh` | Verification: toolchain, outbound net, read-only mounts, network posture, NIN-273 proxy narrow path + isolation canaries |
@@ -81,12 +84,26 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   password-only auth (NIN-275).
 - **F-01 (High)**: `create-vm.sh` downloads the free-tts skill from a
   mutable third-party URL with no SHA256 pin (NIN-279 + GAP).
-- **F-02/F-16 (Medium)**: template/deployed/instance three-way drift and
-  guides contradicting actual posture (**GAP** — no issue owns these).
+- **F-02/F-16 (Medium)**: template/deployed/instance three-way drift →
+  **NIN-280** exists (Todo; must normalize the flag-rendered deployed
+  form); guides vs reality on `hostLoopback: false` → **NIN-273 (landed)
+  + NIN-264** (verify must fail on posture regression, not print it) —
+  corrected per review 2026-12-01; NIN-279 keeps only free-tts/edge-tts
+  removal + its `verify-vm.sh` blast radius + skill pinning.
 - **F-06 (Medium)**: no guest firewall (NIN-264). **F-12 (Medium)**:
   root-run unpinned npm/pip installs (NIN-268/275/279).
-- **F-09 (Low)**: patches flow but no CVE assurance (NIN-269).
+- **F-09 (Low)**: patches flow but no CVE assurance (NIN-269;
+  `upgradePackages` is now `false` — apt moved post-converge, D-004).
 - **F-18 (Low)**: no monitoring/detection (**GAP**).
+- **NIN-273 rework findings (2026-12-02)**: **F-19 (Medium)** one global
+  proxy marker couples every VM's egress policy; **F-24 (Medium)**
+  proxy-only egress is advisory — nothing enforces it in-guest
+  (NIN-264); **F-20/F-21/F-23/F-25 (Low)** relay pid-kill identity,
+  upstream identity/port-squatting, relay connection limits, canary-B
+  false alarm — all **open gaps with proposed dispositions in the audit**
+  (no issues created); **F-22 (Low)** DNS rebinding accepted (D-004);
+  **F-26 (Info)** test fixture in prod asset dir + fence unit tests not
+  committed.
 - `free-tts` still defined in the repo template (NIN-279 — must also fix
   `verify-vm.sh`, which checks for it).
 - No Tailscale yet (NIN-266); `ngh`/`linear` CLI missing in guest
@@ -94,7 +111,10 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
 
 ## Evidence / test VMs
 
-Lima is installed on this host (`~/.local/bin/limactl`). Existing VMs:
-`default`, `kong-hybrid-dp`, `oc1`, `oc2`, `unit-coverage-assessment`,
-`wallstreet` (Running). Which of these were built from `hardened.yaml` is
-to be confirmed during NIN-263.
+Lima is installed on this host (`~/.local/bin/limactl`). VMs as of
+2026-12-02: `for-verify` (Running — interactive, do not disturb),
+`nin273-proof` (Running, NIN-273 narrow-path proof, expendable),
+`default` (Running), `wallstreet` + `unit-coverage-assessment` (Stopped,
+old-template evidence for F-05/F-07). `wallstreet`/`oc1`/`oc2` were built
+from `hardened.yaml` (see audit Appendix A.1); `nin273-proof` is the
+new-template (`hostLoopback: false`) evidence VM (audit Appendix B).

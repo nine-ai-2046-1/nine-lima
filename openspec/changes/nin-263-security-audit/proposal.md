@@ -24,6 +24,18 @@ prioritised and the project cannot show residual risk after completion.
 - Deliverable: `dev/docs/audit-security-risk-2026-12-01.md`, linked from
   `dev/docs/tech.md`.
 
+### Rework (2026-12-02)
+
+The branch gained the NIN-273 narrow proxy path after the first pass. The
+same deliverable is refreshed in place (file name unchanged, so the
+`tech.md` link stays valid): every initial finding re-verified against
+HEAD `2633048`, new Area E findings F-19..F-26 for the proxy machinery
+(marker trust, SSRF fence, relay/pid/port-squatting, env carriers,
+fixture/tests hygiene), live re-proofs in Appendix B, and the reviewer's
+2026-12-01 "要改（minor）" doc follow-ups applied (residual-risk wording,
+F-16 mapping → NIN-273 + NIN-264, D-003 item 3 correction). No sibling
+fixes and no new issues are created by the rework.
+
 ## No Code Changes
 
 This change writes documentation only. No fix from the sibling issues is
