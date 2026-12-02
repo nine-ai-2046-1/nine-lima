@@ -263,6 +263,24 @@ if [ "$NEW_TMPL" = 1 ]; then
 fi
 
 echo
+echo "═══ 7. Template drift (NIN-280, read-only) ═══"
+# Three-way drift: repo template vs deployed template vs THIS instance's
+# lima.yaml. Reported here so create-vm/verify-vm fail loud on drift; the
+# check itself never writes anything (see check-template-drift.sh).
+DRIFT_SCRIPT="$SCRIPT_DIR/check-template-drift.sh"
+if [ -f "$DRIFT_SCRIPT" ]; then
+  if drift_out="$(bash "$DRIFT_SCRIPT" "$VM" 2>&1)"; then
+    ok "template drift: none (repo == deployed render, instance lima.yaml consistent)"
+    printf '%s\n' "$drift_out" | sed 's/^/    /'
+  else
+    bad "template drift detected (repo / deployed / $VM lima.yaml)"
+    printf '%s\n' "$drift_out" | sed 's/^/    /'
+  fi
+else
+  echo "  ⚪ SKIP: $DRIFT_SCRIPT missing — drift check not run"
+fi
+
+echo
 echo "════════════════════════════════"
 echo "RESULT: $PASS passed, $FAIL failed"
 echo "════════════════════════════════"

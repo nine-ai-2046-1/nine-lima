@@ -80,6 +80,7 @@ limactl shell tts-for-agent
 | `scripts/create-vm.sh` | 一鍵開箱：安裝模板 → 建立/啟動 VM → 裝 free-tts skill → 自動跑驗證 |
 | `scripts/start-vm.sh` | NIN-291: start an existing VM (wraps `limactl start` + marker → ensure → guest converge → sync-env), optional `--proxy PORT` |
 | `scripts/verify-vm.sh` | 驗證工具鏈、出站網絡、唯讀掛載邊界、network posture |
+| `scripts/check-template-drift.sh` | NIN-280: read-only three-way template drift check (repo template vs deployed template vs instance `lima.yaml`); exit 1 on drift, never writes |
 
 ### create-vm.sh 選項
 
@@ -104,6 +105,7 @@ limactl shell tts-for-agent
 lima-cli create-vm          # 喺 project 目錄：建加固 VM（名 = folder 名）
 lima-cli start-vm           # start an existing VM (add --proxy <port> for the host-proxy path)
 lima-cli verify-vm          # 14 項驗證
+lima-cli check-drift        # NIN-280: detect template drift (repo/deployed/instance), read-only, exit 1 on drift
 ```
 
 ### Agent Skill（`/lima-cli` 觸發）

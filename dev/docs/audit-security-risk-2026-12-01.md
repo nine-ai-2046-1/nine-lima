@@ -155,6 +155,16 @@ Trust boundaries that hold (positive controls, proven this session):
     still has the writable `out` mount, no portForwards block.
   - **Disposition confirmed: NIN-280 exists** (Todo, "Detect template
     drift: repo vs deployed template vs running VM lima.yaml").
+  - **Detection implemented (2026-12-02, NIN-280)** — read-only
+    `scripts/check-template-drift.sh` (CLI: `lima-cli check-drift [vm]`)
+    checks all three layers and `verify-vm.sh` gained a drift section, so
+    `create-vm`/`verify-vm` fail loud instead of proceeding silently.
+    Live run on this host: repo→deployed **clean** (deployed == repo
+    rendered with the marker port 9999); `for-verify` + `nin273-proof`
+    **clean**; `wallstreet` → **4 drift findings** (hostLoopback `true`,
+    `propagateProxyEnv` unset, extra writable `~/lima-shared/out` mount,
+    no `portForwards` ignore for marker 9999) each with a recreate hint.
+    Residual: recreate `wallstreet` — pending owner decision.
 
 #### F-03 — Lima install verification is strong but the pin is narrow
 - **Severity: Low** · Residual risk · Supply chain
@@ -610,7 +620,7 @@ accepted consciously or newly scoped:
 | Finding | Severity | Mapped issue(s) |
 |---|---|---|
 | F-01 skill download no integrity | High | NIN-279 (pinning folded in) |
-| F-02 template three-way drift | Medium | **NIN-280** (confirmed exists; was GAP → sibling issue under NIN-260) |
+| F-02 template three-way drift | Medium | **NIN-280** (confirmed exists; was GAP → sibling issue under NIN-260) — **detection implemented 2026-12-02** |
 | F-03 Lima pin narrow | Low | NIN-269 (accepted residual risk) |
 | F-04 guest reaches LAN | High | NIN-271 (w/ NIN-270, NIN-272) — re-proven on new template |
 | F-05 hostLoopback lateral paths | High (old VMs) | NIN-273 (landed), NIN-264, NIN-267, NIN-280 |

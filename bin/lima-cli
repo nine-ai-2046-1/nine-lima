@@ -53,6 +53,10 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
                      limactl start + the nine-lima start steps — marker write →
                      ensure → guest converge → sync-env). name defaults to the folder name
   lima-cli verify-vm [name]            14 項驗證（工具鏈/出站/唯讀掛載/posture/proxy 窄路）
+  lima-cli check-drift [name]          NIN-280: read-only three-way template drift check
+                     (repo template vs deployed ~/.lima/_templates/hardened.yaml vs
+                     instance lima.yaml). No name = host-wide; a name = L1 + that VM.
+                     Exit 0 = clean, 1 = drift, 2 = usage error. Never writes anything.
   lima-cli proxy [cmd] [name]          NIN-273 proxy 窄路管理（host 側）
   lima-cli version                     版本
   lima-cli help                        本說明
@@ -88,6 +92,7 @@ proxy 子指令（scripts/proxy.sh）:
   lima-cli verify-vm my-app                         # 驗證
   lima-cli start-vm my-app --proxy 9999             # start + all outbound via host port 9999
   lima-cli start-vm my-app                          # start + direct network
+  lima-cli check-drift                              # detect template drift (repo/deployed/instances)
   limactl shell my-app                              # 進入 VM
 EOF
 }
@@ -159,6 +164,15 @@ case "$cmd" in
     if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then name="$1"; shift; fi
     [ -n "$name" ] || name="$(default_vm_name)"
     exec bash "$CLI_HOME/scripts/verify-vm.sh" "$name" "$@"
+    ;;
+
+  check-drift)
+    # NIN-280: read-only three-way template drift detection. Args pass
+    # through: no arg = host-wide (repo -> deployed -> every instance),
+    # a VM name = L1 + that VM only. Never writes; exit 0 = clean,
+    # 1 = drift, 2 = usage/environment error.
+    export PATH="$HOME/.local/bin:$PATH"
+    exec bash "$CLI_HOME/scripts/check-template-drift.sh" "$@"
     ;;
 
   proxy)

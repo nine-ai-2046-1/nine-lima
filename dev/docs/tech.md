@@ -22,14 +22,15 @@ installs the toolchain, and verifies the result.
 
 | Path | Role |
 |---|---|
-| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `proxy` |
+| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `check-drift`, `proxy` |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
 | `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy (ensure + guest converge + sync-env), optional free-tts skill, runs verification |
 | `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT` (same contract as create-vm: 1-65535, 7891 reserved, no default, no auto-detect; invalid → error before any side effect); VM missing → clear error pointing at create-vm |
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
-| `scripts/verify-vm.sh` | Verification: toolchain, outbound net, read-only mounts, network posture, NIN-273 proxy narrow path + isolation canaries |
+| `scripts/verify-vm.sh` | Verification: toolchain, outbound net, read-only mounts, network posture, NIN-273 proxy narrow path + isolation canaries, **template drift (section 7 → `check-template-drift.sh`, NIN-280)** |
+| `scripts/check-template-drift.sh` | NIN-280: **read-only** three-way drift detection — repo `templates/hardened.yaml` rendered with the marker port vs deployed `~/.lima/_templates/hardened.yaml` vs each instance `~/.lima/<name>/lima.yaml` (`limactl list`, field level). Exit 0 = clean, 1 = drift, 2 = usage error; never writes, never probes a port (D-005), no VM boot. Exposed as `lima-cli check-drift [name]` |
 | `scripts/build-and-deploy.sh` | Deploys CLI/template/guides/skills to their usage locations |
 | `templates/hardened.yaml` | The hardened Lima template (see below) |
 | `agents/lima-cli/SKILL.md` | Master copy of the coding-agent skill |
@@ -86,8 +87,12 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
 - **F-01 (High)**: `create-vm.sh` downloads the free-tts skill from a
   mutable third-party URL with no SHA256 pin (NIN-279 + GAP).
 - **F-02/F-16 (Medium)**: template/deployed/instance three-way drift →
-  **NIN-280** exists (Todo; must normalize the flag-rendered deployed
-  form); guides vs reality on `hostLoopback: false` → **NIN-273 (landed)
+  **NIN-280 detection implemented 2026-12-02** — `lima-cli check-drift`
+  (`scripts/check-template-drift.sh`, read-only, exit 1 on drift) plus
+  `verify-vm.sh` section 7, and the check normalizes the flag-rendered
+  deployed form (expected = repo rendered with the marker port). Residual:
+  `wallstreet` is still stale-template drift → recreate pending owner
+  decision; guides vs reality on `hostLoopback: false` → **NIN-273 (landed)
   + NIN-264** (verify must fail on posture regression, not print it) —
   corrected per review 2026-12-01; NIN-279 keeps only free-tts/edge-tts
   removal + its `verify-vm.sh` blast radius + skill pinning.

@@ -21,6 +21,7 @@ description: Use when the user wants to create, set up, start, verify or trouble
 | `lima-cli create-vm [name] [flags]` | 建加固 VM（建完自動跑 14 項驗證） |
 | `lima-cli start-vm [name] [--proxy PORT]` | Start an existing VM (NIN-291): wraps `limactl start` + marker → ensure → guest converge → sync-env; `--proxy` = host-proxy port (1-65535, no default, no auto-detect), omit = direct network |
 | `lima-cli verify-vm [name]` | 14 項驗證：工具鏈、出站網絡、唯讀掛載、network posture |
+| `lima-cli check-drift [name]` | NIN-280: read-only three-way template drift check (repo template vs deployed `~/.lima/_templates/hardened.yaml` vs instance `lima.yaml`); no name = host-wide, a name = that VM only; exit 0 clean / 1 drift / 2 usage error; never writes, never probes a port |
 | `lima-cli create-vm --dry-run` | 預覽會建咩（唔真係建） |
 
 - **VM 名預設 = 當前資料夾名**（lowercase + sanitize）。例：喺 `~/projects/my-app` 打 `lima-cli create-vm` → VM 名 `my-app`

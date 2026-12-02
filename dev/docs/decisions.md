@@ -42,7 +42,12 @@ follows (reviewer ruling, GrokBot同學, 2026-12-01):
 1. Skill-download integrity (F-01) → folded into **NIN-279**.
 2. Template three-way drift check (F-02) → **new sibling issue under
    NIN-260** (owner confirmed 2026-12-01): warn/fail when a running VM's
-   `lima.yaml` differs from the repo template. *(Realised as **NIN-280**.)*
+   `lima.yaml` differs from the repo template. *(Realised as **NIN-280**;
+   detection implemented 2026-12-02 — read-only
+   `scripts/check-template-drift.sh` / `lima-cli check-drift` +
+   `verify-vm.sh` section 7, expected render normalised against the
+   marker port. Residual: `wallstreet` stale-template recreate pending
+   owner decision.)*
 3. Docs/verify consistency (F-16) → ~~folded into **NIN-279 +
    `verify-vm.sh`**~~ **corrected per review 2026-12-01, applied
    2026-12-02**: the guides-vs-reality contradiction about

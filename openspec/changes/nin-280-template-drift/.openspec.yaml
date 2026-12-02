@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-02
+goal: "Read-only three-way drift detection proven on the real host: clean exits 0,
+  perturbed deployed template and stale wallstreet exit 1 with named files + hints"
