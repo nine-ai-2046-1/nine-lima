@@ -102,3 +102,62 @@ git clone https://github.com/user/repo.git
 | **Rust 語言** | `rustc --version`| `1.97.1` | Ubuntu 官方簽名倉庫（NIN-274，非 Rustup） |
 | **Cargo 工具**| `cargo --version`| `1.97.1` | Ubuntu 官方簽名倉庫（NIN-274，非 Rustup） |
 | **Vim 編輯器**| `vim --version` | `9.2` | Ubuntu 官方倉庫 |
+| **cron (scheduler)** | `crontab -l` | `3.0pl1-209ubuntu1` | Ubuntu signed repos — installed + `systemctl enable --now` at build time, self-verified (NIN-278) |
+
+## 五、 Cron scheduling (NIN-278)
+
+The VM ships `cron` as a **template contract**, not image luck: the
+system provision installs the `cron` package from the signed Ubuntu
+repos and runs `systemctl enable --now cron` followed by a fail-loud
+self-verify (`command -v crontab`, `systemctl is-active cron`,
+`systemctl is-enabled cron`). `verify-vm.sh` §1 re-checks the same
+read-only on every run (`crontab`, `cron-daemon` — 34 → 36 checks).
+
+### Add / inspect / remove jobs — NO sudo required
+
+Job management is **user-level**: as the unprivileged guest user,
+plain `crontab` works with zero sudo/root — this is exactly the path
+OpenCode will drive later when it creates jobs per your request (the
+job creator itself is out of scope for NIN-278):
+
+```bash
+crontab -e               # edit your own crontab ($EDITOR)
+crontab -l               # list it
+crontab -r               # remove it
+# one-shot install without an editor:
+printf '%s\n' '* * * * * date >> /tmp/my-job.log 2>&1' | crontab -
+```
+
+Proven on `nin278-test` (2026-12-02): `crontab -l` empty → sample job
+installed as uid 502 with NO sudo → it **actually fired** within one
+minute (journal evidence: `CRON[…]: (lima) CMD (date >> …)` plus the
+log line) → `crontab -r` → `no crontab for lima`. Provisioning never
+creates, edits or removes any user crontab.
+
+### Cron environment and the proxy — the PROVEN nuance
+
+Cron does not run login shells, so `/etc/profile.d/*` is NOT sourced.
+But — proven by a fired job on `nin278-test`, correcting an earlier
+assumption — Debian/Ubuntu cron opens a **PAM session for every job**
+(`/etc/pam.d/cron` contains `session required pam_env.so`), and
+`pam_env` reads `/etc/environment`, which is exactly where NIN-273's
+marker-driven proxy block lives. Observed on a marker=`present` VM:
+
+- the fired job saw **6 proxy vars** (`http_proxy=…:9999`, `https_proxy`,
+  `HTTP_PROXY`, `HTTPS_PROXY`, `no_proxy`, `NO_PROXY`) → outbound HTTP
+  from cron goes through the proxy **automatically** (job result:
+  `env_inherited=200`).
+- with those vars stripped, direct outbound from cron also worked
+  (`forced_direct=200`) — egress from cron is **not proxy-enforced**
+  (audit F-24, advisory posture), which is why inheriting the env
+  matters.
+- an explicit `-x http://127.0.0.1:9999` also works from cron
+  (`explicit_proxy=200`) — the supported pattern when a job must pin
+  the proxy itself (e.g. a crontab env assignment at the top of the
+  crontab).
+- marker=`absent` → the block is removed from `/etc/environment` by
+  converge → jobs go direct. Mechanism-level inference from the same
+  PAM path, NOT re-tested in the NIN-278 cycle (absent-path tests were
+  out of scope for it).
+- Nothing here auto-detects: the port comes ONLY from the `--proxy`
+  marker (D-005); the template injects nothing into cron.

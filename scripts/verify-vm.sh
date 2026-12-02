@@ -55,6 +55,14 @@ check_cmd nine-gh 'git -C /opt/nine-gh remote get-url origin'
 # design until then.
 check_cmd linear    'linear --version'
 check_cmd linear-cli 'git -C /opt/linear-cli remote get-url origin'
+# NIN-278: cron is installed AND enabled (template contract, build time).
+# Day-2 job management is user-level and needs NO sudo — the unprivileged
+# guest user drives their own crontab with plain `crontab` (that is the
+# path OpenCode will use later). These checks are READ-ONLY: verify-vm
+# never installs a crontab (the install/fire/remove cycle is the issue's
+# live proof on the disposable VM).
+check_cmd crontab   'command -v crontab'
+check_cmd cron-daemon 'systemctl is-active cron | grep -qx active && systemctl is-enabled cron | grep -qx enabled && echo "cron active+enabled"'
 
 # Section 2 retired by NIN-279 (free-tts/edge-tts checks removed); the
 # remaining section numbers are unchanged so existing "section 6/7"

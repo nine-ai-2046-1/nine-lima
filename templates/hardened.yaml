@@ -258,7 +258,8 @@ provision:
           nodejs npm \
           python3 python3-pip python3-venv \
           rustc cargo rustfmt rust-clippy \
-          git gh curl ca-certificates unzip
+          git gh curl ca-certificates unzip \
+          cron
       }
       ok=0
       for i in 1 2 3; do
@@ -277,6 +278,27 @@ provision:
       command -v cargo
       command -v rustc
       command -v gh
+
+      # --- NIN-278: cron installed + enabled at build time (root) ---
+      # The Ubuntu cloud image ships cron installed/active/enabled today
+      # (gap probe: nin273-proof), but nothing asserted it — this block
+      # makes it a TEMPLATE CONTRACT instead of image luck. Both
+      # operations are idempotent (apt install above = no-op when
+      # present; enable --now = converging no-op) so re-provisioning
+      # every boot is safe. Day-2 job management is USER-LEVEL and needs
+      # NO sudo/root: the guest user (and OpenCode later) adds/edits/
+      # lists/removes their own crontab with plain `crontab`
+      # (`crontab -e`/`-l`/`-r`) — that path keeps working after NIN-268
+      # removes runtime sudo and root. Provisioning NEVER touches any
+      # user crontab. Cron jobs run with a MINIMAL environment (no
+      # /etc/environment, no /etc/profile.d — those only reach login
+      # sessions), so a job needing the proxy must set its own
+      # http_proxy; see guides/03 (NIN-278 proof).
+      systemctl enable --now cron
+      # Fail loud if the daemon is not actually usable (self-verify).
+      command -v crontab
+      systemctl is-active cron
+      systemctl is-enabled cron
 
       # --- NIN-276: nine-gh clone + global ngh (build time, root) ---
       # gh ships from the SAME signed Ubuntu repos as the rest of the

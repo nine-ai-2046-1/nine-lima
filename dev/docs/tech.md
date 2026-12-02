@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-02 (NIN-276: gh + nine-gh clone + global `ngh` added to template/verify; NIN-274: build-time Rust toolchain + global TypeScript added to template/verify; NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
+Last updated: 2026-12-02 (NIN-278: cron installed + enabled as a template contract at build time, user-crontab (no-sudo) path proven, cron PAM/pam_env proxy-env nuance documented; NIN-276: gh + nine-gh clone + global `ngh` added to template/verify; NIN-274: build-time Rust toolchain + global TypeScript added to template/verify; NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
 
 ## Security audit
 
@@ -29,7 +29,7 @@ installs the toolchain, and verifies the result.
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
-| `scripts/verify-vm.sh` | Verification: toolchain, outbound net, read-only mounts, network posture, NIN-273 proxy narrow path + isolation canaries, **template drift (section 7 → `check-template-drift.sh`, NIN-280)** |
+| `scripts/verify-vm.sh` | Verification: toolchain (incl. cron, NIN-278), outbound net, read-only mounts, network posture, NIN-273 proxy narrow path + isolation canaries, **template drift (section 7 → `check-template-drift.sh`, NIN-280)** |
 | `scripts/check-template-drift.sh` | NIN-280: **read-only** three-way drift detection — repo `templates/hardened.yaml` rendered with the marker port vs deployed `~/.lima/_templates/hardened.yaml` vs each instance `~/.lima/<name>/lima.yaml` (`limactl list`, field level). Exit 0 = clean, 1 = drift, 2 = usage error; never writes, never probes a port (D-005), no VM boot. Exposed as `lima-cli check-drift [name]` |
 | `scripts/build-and-deploy.sh` | Deploys CLI/template/guides/skills to their usage locations |
 | `templates/hardened.yaml` | The hardened Lima template (see below) |
@@ -66,7 +66,14 @@ Current settings as of this writing:
   npm, python3, pip, venv, **rustc, cargo, rustfmt, clippy (NIN-274 —
   signed Ubuntu repos, no rustup, no new outbound host)**, git, **gh
   (NIN-276 — Ubuntu universe `2.46.0`, same signed repos, no new
-  outbound host)**, curl, ca-certificates, unzip from official
+  outbound host)**, curl, ca-certificates, unzip, **cron (NIN-278 —
+  package from the same signed repos + `systemctl enable --now cron` +
+  fail-loud self-verify `command -v crontab`/`is-active`/`is-enabled`,
+  so installed+enabled is a template contract, not image luck; day-2
+  job management is USER-LEVEL `crontab -e/-l/-r` with NO sudo —
+  provisioning never touches a user crontab, and cron jobs inherit the
+  marker-driven `/etc/environment` proxy block via cron's per-job PAM
+  session (`pam_env`) — proven, see guides/03)** from official
   Ubuntu signed repos only; **single path** — proxy when marker=present
   (retry only, no direct fallback, loud failure), direct when absent.
   NIN-276 also clones `nine-gh` → `/opt/nine-gh` ONCE at build time

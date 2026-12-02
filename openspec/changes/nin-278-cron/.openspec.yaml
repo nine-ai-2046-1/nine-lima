@@ -1,0 +1,13 @@
+schema: spec-driven
+created: 2026-12-02
+goal: "Disposable VM nin278-test proves cron is a template contract (apt
+  install + systemctl enable --now at build time, self-verified), the
+  unprivileged guest user installs/removes their OWN crontab with plain
+  crontab (no sudo) and a sample job ACTUALLY FIRES (journal + log
+  evidence), a fired job shows cron's per-job PAM session inheriting
+  the marker's 6 proxy vars from /etc/environment (env_inherited=200),
+  forced-direct and explicit -x http://127.0.0.1:9999 both 200 — the
+  plan-time 'cron never sees /etc/environment' hypothesis refuted by
+  the proof — verify-vm green with the honest 34 -> 36 count, both
+  template renders validate, no port auto-detect or proxy injection
+  into cron added"

@@ -37,6 +37,7 @@
 - 檔案共享與隔離原理（Mac ↔ VM 檔案點樣傳）
 - 關鍵概念：`~` 是 VM 內部磁碟，絕非 Mac 磁碟！
 - 預裝工具鏈驗證（Node v24、npm/npx、Python 3.14、TypeScript、Rust 1.97、gh、ngh、linear、vim）
+- Cron scheduling (NIN-278): no-sudo user `crontab`, sample job proven to fire, cron env + proxy nuance (PAM `pam_env` reads `/etc/environment`)
 
 ### 4. [04-multi-vm-and-lifecycle.md](./04-multi-vm-and-lifecycle.md) — 多 VM 管理與資源配置
 - 運行多個不同狀態（State）與獨立儲存（Storage）嘅 VM
