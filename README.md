@@ -15,7 +15,7 @@ git clone https://github.com/nine-ai-2046-1/nine-lima.git && cd nine-lima
 
 # 之後喺任何 project 目錄：
 cd ~/projects/my-app
-lima-cli create-vm          # 建加固 VM「my-app」（opencode/python/node/edge-tts 齊晒）
+lima-cli create-vm          # 建加固 VM「my-app」（opencode/python/node 齊晒）
 lima-cli verify-vm          # 14 項驗證
 limactl shell my-app        # 進入 VM
 ```

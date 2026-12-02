@@ -5,7 +5,7 @@
 # Usage:
 #   ./scripts/start-vm.sh <vm-name> [--proxy PORT]
 # Example:
-#   ./scripts/start-vm.sh tts-for-agent --proxy 9999
+#   ./scripts/start-vm.sh my-app --proxy 9999
 #
 # The user never types limactl: start-vm wraps the equivalent
 # `limactl start <name>` flow plus the nine-lima start steps (NIN-273):
@@ -46,8 +46,8 @@ Usage: ./scripts/start-vm.sh <vm-name> [--proxy PORT]
   -h, --help    Show this help
 
 Examples:
-  ./scripts/start-vm.sh tts-for-agent --proxy 9999
-  ./scripts/start-vm.sh tts-for-agent            # direct outbound
+  ./scripts/start-vm.sh my-app --proxy 9999
+  ./scripts/start-vm.sh my-app            # direct outbound
 
 Or via the CLI: lima-cli start-vm <vm-name> [--proxy PORT]
 EOF

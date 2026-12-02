@@ -1,6 +1,6 @@
 # ==================================================================== #
 # HARDENED Lima template — "預設全封鎖，遇到阻礙先逐樣解鎖"
-# Ready-to-use: Ubuntu + Node.js/npm + Python3/pip + opencode + edge-tts
+# Ready-to-use: Ubuntu + Node.js/npm + Python3/pip + opencode
 #
 # 一鍵開箱（推薦）：只需要提供 VM 名稱
 #   ./scripts/create-vm.sh <vm-name>
@@ -324,11 +324,6 @@ provision:
         echo "npm attempt $i failed, retrying in 10s..."
         sleep 10
       done
-      # edge-tts：獨立 venv + symlink 到 ~/.local/bin（Ubuntu login shell PATH 已包含）
-      python3 -m venv ~/.local/share/venvs/free-tts
-      ~/.local/share/venvs/free-tts/bin/pip install --quiet --retries 5 edge-tts
-      mkdir -p ~/.local/bin
-      ln -sf ~/.local/share/venvs/free-tts/bin/edge-tts ~/.local/bin/edge-tts
+      # NIN-279: free-tts/edge-tts install removed — new VMs do not get it.
       # 自我驗證（任一失敗即中止，cloud-init 會報 error 方便排查）
       opencode --version
-      ~/.local/bin/edge-tts --version

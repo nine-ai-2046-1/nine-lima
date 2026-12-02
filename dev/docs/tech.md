@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-02 (NIN-263 rework: audit refreshed to current branch + extended to NIN-273 machinery)
+Last updated: 2026-12-02 (NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
 
 ## Security audit
 
@@ -24,7 +24,7 @@ installs the toolchain, and verifies the result.
 |---|---|
 | `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `check-drift`, `proxy` |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
-| `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy (ensure + guest converge + sync-env), optional free-tts skill, runs verification |
+| `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy (ensure + guest converge + sync-env), runs verification (no skill downloads — NIN-279) |
 | `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT` (same contract as create-vm: 1-65535, 7891 reserved, no default, no auto-detect; invalid → error before any side effect); VM missing → clear error pointing at create-vm |
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
@@ -67,8 +67,9 @@ Current settings as of this writing:
   Ubuntu signed repos only; **single path** — proxy when marker=present
   (retry only, no direct fallback, loud failure), direct when absent.
 - Provisioning (user): installs `@opencode/cli` globally via npm (no version
-  pin), creates `free-tts` venv + `edge-tts` symlink, self-verifies;
-  proxy env passed explicitly (`sudo env http_proxy=…`) when present.
+  pin), self-verifies; proxy env passed explicitly (`sudo env http_proxy=…`)
+  when present. NIN-279: the `free-tts` venv + `edge-tts` symlink install
+  was removed — new VMs do not get it.
 
 ## Known gaps (post-audit, NIN-263)
 
@@ -84,8 +85,13 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
 - **F-08 (High)**: passwordless `sudo` for the guest user (NIN-268).
 - **F-11 (High)**: `opencode serve` reachable from host and every guest,
   password-only auth (NIN-275).
-- **F-01 (High)**: `create-vm.sh` downloads the free-tts skill from a
-  mutable third-party URL with no SHA256 pin (NIN-279 + GAP).
+- **F-01 (High)**: ~~`create-vm.sh` downloads the free-tts skill from a
+  mutable third-party URL with no SHA256 pin~~ **resolved by NIN-279
+  (2026-12-02)**: the download was removed together with the free-tts
+  install — no skill/tool download remains in `create-vm.sh` or the
+  template (the only downloader left, `install-lima.sh`, is
+  SHA256-pinned); the integrity-pin policy for any future download is
+  recorded where the download used to be.
 - **F-02/F-16 (Medium)**: template/deployed/instance three-way drift →
   **NIN-280 detection implemented 2026-12-02** — `lima-cli check-drift`
   (`scripts/check-template-drift.sh`, read-only, exit 1 on drift) plus
@@ -97,7 +103,8 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   corrected per review 2026-12-01; NIN-279 keeps only free-tts/edge-tts
   removal + its `verify-vm.sh` blast radius + skill pinning.
 - **F-06 (Medium)**: no guest firewall (NIN-264). **F-12 (Medium)**:
-  root-run unpinned npm/pip installs (NIN-268/275/279).
+  root-run unpinned npm install (NIN-268/275; the `pip install edge-tts`
+  half was removed by NIN-279).
 - **F-09 (Low)**: patches flow but no CVE assurance (NIN-269;
   `upgradePackages` is now `false` — apt moved post-converge, D-004).
 - **F-18 (Low)**: no monitoring/detection (**GAP**).
@@ -110,8 +117,10 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   (no issues created); **F-22 (Low)** DNS rebinding accepted (D-004);
   **F-26 (Info)** test fixture in prod asset dir + fence unit tests not
   committed.
-- `free-tts` still defined in the repo template (NIN-279 — must also fix
-  `verify-vm.sh`, which checks for it).
+- ~~`free-tts` still defined in the repo template (NIN-279)~~ **resolved
+  by NIN-279 (2026-12-02)**: template install, `create-vm.sh` skill
+  download and `verify-vm.sh` checks all removed; proven on a fresh VM
+  (`nin279-test`: no edge-tts / skill / venv, verification green).
 - No Tailscale yet (NIN-266); `ngh`/`linear` CLI missing in guest
   (NIN-276/277).
 

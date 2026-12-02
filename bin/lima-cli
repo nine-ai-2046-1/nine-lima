@@ -67,7 +67,6 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
   --disk SIZE        磁碟 GiB（thin provisioning）
   --proxy PORT       NIN-273: guest 出站經本機 proxy（1-65535；冇預設值、
                      唔 auto-detect — Decision 2026-12-02）；唔傳 = direct
-  --skip-tts-skill   唔安裝 free-tts skill
   --dry-run          只顯示會建咩，唔真係建
 
 start-vm flags (passed to scripts/start-vm.sh; only starts EXISTING VMs):

@@ -57,6 +57,9 @@
 - [x] 5.6 Confirm dispositions: NIN-279/NIN-280 exist, D-001..D-005
   present; **no new issues created** — new gaps recorded in the audit with
   proposed dispositions and reported to the owner.
+  *(Update 2026-12-02: the F-01 + F-13 dispositions folded into NIN-279
+  were implemented by NIN-279 — free-tts/edge-tts install, skill download
+  and verify checks removed; see change `nin-279-remove-free-tts`.)*
 - [x] 5.7 Apply the reviewer's minor follow-up: residual-risk items 1-2,
   F-16 mapping (→ NIN-273 + NIN-264), mapping table, gap table, and
   `decisions.md` D-003 item 3.

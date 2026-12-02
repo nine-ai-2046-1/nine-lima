@@ -124,7 +124,13 @@ Trust boundaries that hold (positive controls, proven this session):
 - **Mapping**: **NIN-279** removes the free-tts instance; **GAP** — no issue
   covers integrity pinning for *future* skill downloads (recommend adding
   SHA256 pinning to `create-vm.sh` in NIN-279 or a new issue).
-- **Rework status (2026-12-02)**: unchanged; still present at current HEAD.
+- **Rework status (2026-12-02)**: unchanged at the NIN-263 rework; then
+  **resolved by NIN-279 (2026-12-02)**: the download (and the whole
+  free-tts install) was removed from `create-vm.sh` — no skill/tool
+  download remains in `create-vm.sh` or `templates/hardened.yaml`, so
+  there is no mutable URL left to pin. GAP narrowed to a policy: any
+  future download must be integrity-pinned (recorded in `create-vm.sh`;
+  `install-lima.sh` remains the SHA256-pinned reference implementation).
 
 #### F-02 — Template state has drifted three ways
 - **Severity: Medium** · Residual risk · Configuration management
@@ -352,6 +358,13 @@ Trust boundaries that hold (positive controls, proven this session):
   `:43-58` (skill). Fresh proof on `nin273-proof`: `edge-tts 7.4.2`
   installed and skill present — i.e. a NIN-279 removal **without** the
   verify update would produce exactly the failure warned about here.
+- **Resolution (2026-12-02, NIN-279)**: **resolved** — the template
+  install, the `create-vm.sh` skill download and the `verify-vm.sh`
+  checks (`edge-tts` line + skill section) were all removed together, so
+  the warned-of failure cannot occur. Proven on a fresh VM
+  (`nin279-test`): no edge-tts / skill / venv, `verify-vm.sh` →
+  `RESULT: 26 passed, 0 failed` (down from 28 — exactly the two removed
+  checks).
 
 #### F-14 — Cron functional (root level proven)
 - **Severity: Info** · Evidence for pending issue
@@ -631,7 +644,7 @@ accepted consciously or newly scoped:
 | F-10 AppArmor on / Seccomp off | Info | — |
 | F-11 opencode service exposure | High | NIN-275 |
 | F-12 root-run unpinned installs | Medium | NIN-268, NIN-275, NIN-279 |
-| F-13 free-tts + verify dependency | Info | NIN-279 (blast radius: verify-vm.sh) |
+| F-13 free-tts + verify dependency | Info | NIN-279 (blast radius: verify-vm.sh) — **resolved 2026-12-02** |
 | F-14 cron baseline works | Info | NIN-278 |
 | F-15 toolchain inventory | Info | NIN-274, NIN-276, NIN-277, NIN-266 |
 | F-16 guides vs reality / verify print-only | Medium | **NIN-273 (landed) + NIN-264** (corrected per review; was "NIN-279") |
@@ -652,7 +665,7 @@ corrections 2026-12-02):
 
 | Gap | Disposition |
 |---|---|
-| F-01 skill-download integrity policy | Fold into **NIN-279** (and any later skill/tool download) |
+| F-01 skill-download integrity policy | Fold into **NIN-279** (and any later skill/tool download) — **done 2026-12-02**: download removed, none remains in this path, integrity-pin policy recorded in `create-vm.sh` |
 | F-02 template consistency check | **NIN-280** (created under NIN-260, decided 2026-12-01): warn/fail when a running VM's `lima.yaml` has drifted from the repo template — must normalize the flag-rendered deployed form (F-02 rework) |
 | F-16 docs / verify consistency | **Corrected per review 2026-12-01**: guides-vs-reality on `hostLoopback: false` → **NIN-273** (end state, landed) + **NIN-264** (verify must *fail* on posture regression). **NIN-279 keeps only**: remove free-tts/edge-tts + `verify-vm.sh` no longer requires them (F-13) + skill-download pinning (F-01) |
 | F-18 detection / monitoring | **Deferred residual risk**; no new issue unless requested |

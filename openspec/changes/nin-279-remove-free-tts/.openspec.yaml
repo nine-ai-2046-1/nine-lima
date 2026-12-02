@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-02
+goal: "Fresh VM nin279-test has no edge-tts / free-tts skill / free-tts venv,
+  verify-vm green with fewer checks, both template renders validate,
+  no unpinned skill/tool download left in the creation path"

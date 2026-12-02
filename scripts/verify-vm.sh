@@ -37,26 +37,11 @@ check_cmd npx      'npx -v'
 check_cmd python3  'python3 --version'
 check_cmd pip3     'python3 -m pip --version | cut -d, -f1'
 check_cmd opencode 'opencode --version'
-check_cmd edge-tts 'edge-tts --version'
 check_cmd git      'git --version'
 
-echo "═══ 2. free-tts skill ═══"
-if run 'test -f ~/.config/opencode/skills/free-tts/SKILL.md'; then
-  # v1 opencode 有 debug skill 可以直接列出；v2 (@opencode/cli) 冇呢個子命令
-  # （會印 help），所以 fallback 到驗證檔案 + frontmatter 有效性
-  _out="$(run 'opencode debug skill' 2>/dev/null || true)"
-  if printf '%s' "$_out" | grep -q '"name": "free-tts"'; then
-    ok "skill installed & detected by opencode (debug skill)"
-  elif printf '%s' "$_out" | grep -q '"name"'; then
-    bad "skill file exists but NOT detected by opencode"
-  elif run 'grep -q "^name: free-tts" ~/.config/opencode/skills/free-tts/SKILL.md && grep -q "^description:" ~/.config/opencode/skills/free-tts/SKILL.md'; then
-    ok "skill deployed with valid frontmatter (opencode v2: loads at session start)"
-  else
-    bad "skill file exists but frontmatter invalid (會被過濾)"
-  fi
-else
-  echo "  ⚪ SKIP: free-tts skill 未安裝（係咪用了 --skip-tts-skill？）"
-fi
+# Section 2 retired by NIN-279 (free-tts/edge-tts checks removed); the
+# remaining section numbers are unchanged so existing "section 6/7"
+# cross-references in the docs stay correct.
 
 echo "═══ 3. Outbound network ═══"
 code="$(run 'curl -s -o /dev/null -w "%{http_code}" --max-time 15 https://registry.npmjs.org/')"

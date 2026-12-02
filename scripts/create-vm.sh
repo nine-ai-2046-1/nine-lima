@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ====================================================================
-# 一鍵開箱：建立加固 VM（opencode + Python + Node + edge-tts + free-tts skill）
+# 一鍵開箱：建立加固 VM（opencode + Python + Node）
 # 用法:
-#   ./scripts/create-vm.sh <vm-name> [--cpus N] [--memory SIZE] [--disk SIZE] [--skip-tts-skill]
+#   ./scripts/create-vm.sh <vm-name> [--cpus N] [--memory SIZE] [--disk SIZE]
 # 範例:
-#   ./scripts/create-vm.sh tts-for-agent
+#   ./scripts/create-vm.sh my-app
 # ====================================================================
 set -euo pipefail
 
@@ -18,7 +18,6 @@ usage() {
   --proxy PORT       NIN-273: 全部 guest 出站經本機 proxy（1-65535 整數）
                      冇預設值、冇 fallback、唔會 auto-detect（Decision
                      2026-12-02）；唔傳 = direct outbound
-  --skip-tts-skill   唔安裝 free-tts skill
 EOF
   exit 1
 }
@@ -26,7 +25,7 @@ EOF
 [ $# -ge 1 ] || usage
 case "$1" in -h|--help) usage ;; esac
 VM_NAME="$1"; shift
-CPUS=""; MEMORY=""; DISK=""; INSTALL_SKILL=1
+CPUS=""; MEMORY=""; DISK=""
 PROXY_GIVEN=0; PROXY_PORT_OPT=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -39,7 +38,6 @@ while [ $# -gt 0 ]; do
         exit 1
       fi
       PROXY_GIVEN=1; PROXY_PORT_OPT="$2"; shift 2 ;;
-    --skip-tts-skill) INSTALL_SKILL=0; shift ;;
     *) echo "❌ 未知選項: $1"; usage ;;
   esac
 done
@@ -236,39 +234,19 @@ if limactl shell "$VM_NAME" -- test -x /usr/local/sbin/nine-lima-proxy-converge 
   # 舊值 —— limactl ControlMaster（pam_env 喺 connect 時凍結 session env，
   # proof run #2 實證：fresh ssh 0 個 proxy var 但 mux 有6個 → limactl shell
   # 入面 curl 追住死 proxy）同 systemd user manager（unset 返0但值即時回歸）。
-  # 必須喺 skill download 之前跑（skill download 用 limactl shell）。
+  # 必須喺 verify（大量用 limactl shell）之前跑。
   echo "==> proxy env 收斂（mux + user manager）"
   bash "$PROXY_SH" sync-env "$VM_NAME"
 else
   echo "ℹ️  舊模板 VM（冇 NIN-273 converge 工具）— 跳過 guest 收斂（recreate 先有窄路）"
 fi
 
-# 4) free-tts skill（預設安裝；喺 VM 內下載）
-#    NIN-273：唔再有 unset-proxy fallback —— marker=present 時 curl 經
-#    /etc/environment 嘅 proxy env 出站；斷就大聲 fail（Decision 1）。
-if [ "$INSTALL_SKILL" = 1 ]; then
-  echo "==> 安裝 free-tts skill"
-  SKILL_URL="https://raw.githubusercontent.com/OpenMinis/MinisSkills/main/free-tts/SKILL.md"
-  limactl shell "$VM_NAME" -- bash -c 'mkdir -p ~/.config/opencode/skills/free-tts'
-  dl_ok=0
-  for i in 1 2 3; do
-    if limactl shell "$VM_NAME" -- bash -c "curl -fsSL --max-time 60 '$SKILL_URL' -o ~/.config/opencode/skills/free-tts/SKILL.md"; then
-      dl_ok=1; break
-    fi
-    echo "skill download attempt $i failed, retrying in 10s..."
-    sleep 10
-  done
-  if [ "$dl_ok" != 1 ]; then
-    echo "❌ 下載 free-tts skill 失敗（網絡問題？proxy 斷？）" >&2
-    echo "   可以之後手動重跑，或者加 --skip-tts-skill 跳過" >&2
-    exit 1
-  fi
-  limactl shell "$VM_NAME" -- bash -c 'head -3 ~/.config/opencode/skills/free-tts/SKILL.md'
-fi
-
-# 5) 驗證
+# 4) 驗證
+# NIN-279 (audit F-01): this script no longer downloads any skill/tool. If a
+# download is ever added, pin its integrity (e.g. SHA256 like
+# install-lima.sh) — never fetch a mutable raw URL without a checksum.
 "$SCRIPT_DIR/verify-vm.sh" "$VM_NAME"
 
 printf '\n🎉 開箱完成！\n'
 printf '   進入 VM: export PATH="$HOME/.local/bin:$PATH" && limactl shell %s\n' "$VM_NAME"
-printf '   內用工具: node -v / python3 --version / pip3 -V / opencode --version / edge-tts --version\n'
+printf '   內用工具: node -v / python3 --version / pip3 -V / opencode --version\n'

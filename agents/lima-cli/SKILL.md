@@ -25,7 +25,7 @@ description: Use when the user wants to create, set up, start, verify or trouble
 | `lima-cli create-vm --dry-run` | 預覽會建咩（唔真係建） |
 
 - **VM 名預設 = 當前資料夾名**（lowercase + sanitize）。例：喺 `~/projects/my-app` 打 `lima-cli create-vm` → VM 名 `my-app`
-- create-vm flags：`--cpus N`、`--memory SIZE`、`--disk SIZE`、`--skip-tts-skill`
+- create-vm flags：`--cpus N`、`--memory SIZE`、`--disk SIZE`
 
 ## 標準工作流
 
