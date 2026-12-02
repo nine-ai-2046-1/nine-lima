@@ -75,6 +75,11 @@ check_cmd nftables 'nft --version'
 check_cmd tailscale-inbound-only-service 'systemctl is-active nine-lima-tailscale-inbound-only.service | grep -qx active && systemctl is-enabled nine-lima-tailscale-inbound-only.service | grep -qx enabled && echo "Tailscale inbound-only policy active+enabled"'
 check_cmd tailscale-inbound-only-rules 'rules="$(sudo -n nft list chain inet nine_lima_tailscale output 2>/dev/null)" || exit 1; printf "%s\n" "$rules" | grep -Eq "ip daddr 100[.]64[.]0[.]0/10 ct state established,related .* accept" && printf "%s\n" "$rules" | grep -Eq "ip daddr 100[.]64[.]0[.]0/10 .* reject" && printf "%s\n" "$rules" | grep -Eq "ip6 daddr fd7a:115c:a1e0::/48 ct state established,related .* accept" && printf "%s\n" "$rules" | grep -Eq "ip6 daddr fd7a:115c:a1e0::/48 .* reject" && echo "reply accepts + peer-output rejects present for IPv4 and IPv6"'
 check_cmd lan-output-blocking-rules 'v4="$(sudo -n nft list set inet nine_lima_tailscale nin_lan_v4 2>/dev/null)" || exit 1; v6="$(sudo -n nft list set inet nine_lima_tailscale nin_lan_v6 2>/dev/null)" || exit 1; rules="$(sudo -n nft list chain inet nine_lima_tailscale output 2>/dev/null)" || exit 1; for cidr in 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15; do printf "%s\n" "$v4" | grep -qF "$cidr" || exit 1; done; printf "%s\n" "$v6" | grep -qF "fc00::/7" && printf "%s\n" "$v6" | grep -qF "fe80::/10" && printf "%s\n" "$rules" | grep -Eq "oifname !=.*lo.*ip daddr @nin_lan_v4 ct state.*new.*untracked.*reject" && printf "%s\n" "$rules" | grep -Eq "oifname !=.*lo.*ip6 daddr @nin_lan_v6 ct state.*new.*untracked.*reject" && echo "NIN-271 private/loopback/link-local sets + NEW/untracked rejects present"'
+# NIN-272: INPUT/FORWARD policy is in the same table and closes public ingress
+# while retaining Lima gateway SSH and same-account Tailscale paths.
+check_cmd public-ingress-firewall 'input="$(sudo -n nft list chain inet nine_lima_tailscale input 2>/dev/null)" || exit 1; forward="$(sudo -n nft list chain inet nine_lima_tailscale forward 2>/dev/null)" || exit 1; printf "%s\n" "$input" | grep -qE "policy drop" && printf "%s\n" "$input" | grep -qE "iifname.*eth0.*192[.]168[.]5[.]2.*tcp dport 22.*accept" && printf "%s\n" "$input" | grep -qE "iifname.*tailscale0.*100[.]64[.]0[.]0/10.*accept" && printf "%s\n" "$input" | grep -qE "iifname.*tailscale0.*fd7a:115c:a1e0::/48.*accept" && printf "%s\n" "$forward" | grep -qE "policy drop" && echo "INPUT/FORWARD drop with Lima SSH + Tailscale peer accepts"'
+check_cmd tailscale-no-public-service 'systemctl is-active nine-lima-tailscale-no-public.service | grep -qx active && systemctl is-enabled nine-lima-tailscale-no-public.service | grep -qx enabled && test -x /usr/local/sbin/nine-lima-tailscale-no-public && echo "Serve/Funnel reconciler active+enabled"'
+check_cmd tailscale-no-public-endpoints 'state="$(tailscale status --json 2>/dev/null | python3 -c '\''import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))'\'' 2>/dev/null || true)"; if [ "$state" != Running ]; then printf "%s (Serve/Funnel unavailable until authenticated)\n" "$state"; exit 0; fi; f="$(tailscale funnel status 2>&1 || true)"; s="$(tailscale serve status 2>&1 || true)"; ! printf "%s\n%s\n" "$f" "$s" | grep -qE "https://" || exit 1; echo "Running backend has no Tailscale HTTPS proxy endpoint"'
 
 # Section 2 retired by NIN-279 (free-tts/edge-tts checks removed); the
 # remaining section numbers are unchanged so existing "section 6/7"
@@ -119,6 +124,45 @@ case "$HL" in
   false) echo "  ℹ️  hostLoopback: false（嚴格隔離：guest 碰唔到 Mac loopback，指南 01）" ;;
   *)     echo "  ℹ️  hostLoopback: 未設定" ;;
 esac
+
+INSTANCE_YAML="$HOME/.lima/$VM/lima.yaml"
+if grep -qE '^[[:space:]]*networks:[[:space:]]*\[\][[:space:]]*$' "$INSTANCE_YAML" 2>/dev/null; then
+  ok "Lima posture: networks: [] (no bridged/vmnet ingress)"
+else
+  bad "Lima posture: networks is not an explicit empty list"
+fi
+PF_COUNT="$(grep -cE '^[[:space:]]*guestPort:' "$INSTANCE_YAML" 2>/dev/null || true)"
+if [ "$PF_COUNT" -eq 0 ]; then
+  ok "Lima portForwards: none"
+elif [ "$PF_COUNT" -eq 1 ] \
+  && grep -qE '^[[:space:]]*ignore:[[:space:]]*true[[:space:]]*$' "$INSTANCE_YAML" \
+  && ! grep -qE '^[[:space:]]*ignore:[[:space:]]*false[[:space:]]*$' "$INSTANCE_YAML"; then
+  ok "Lima portForwards: sole NIN-273 proxy entry is ignored"
+else
+  bad "Lima portForwards: unexpected active or extra forwarding configuration"
+fi
+SSH_PORT="$(limactl list --format '{{.Name}} {{.SSHLocalPort}}' 2>/dev/null | awk -v n="$VM" '$1==n {print $2}')"
+if [ -n "$SSH_PORT" ] && [ "$SSH_PORT" != 0 ]; then
+  NONLOOP_SSH="$(lsof -nP -iTCP:"$SSH_PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $9 !~ /^127[.]0[.]0[.]1:/ {print $9}')"
+  if [ -z "$NONLOOP_SSH" ]; then
+    ok "host SSH listener $SSH_PORT is loopback-only"
+  else
+    bad "host SSH listener $SSH_PORT is non-loopback: $NONLOOP_SSH"
+  fi
+else
+  bad "cannot determine $VM host SSH listener"
+fi
+HA_PID="$(limactl list --json | python3 -c 'import json,sys; rows=map(json.loads,sys.stdin); print(next((str(x.get("hostAgentPID", "")) for x in rows if x.get("name")==sys.argv[1]), ""))' "$VM" 2>/dev/null || true)"
+if [ -n "$HA_PID" ]; then
+  HA_NONLOOP="$(lsof -nP -a -p "$HA_PID" -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $9 !~ /^127[.]0[.]0[.]1:/ {print $9}')"
+  if [ -z "$HA_NONLOOP" ]; then
+    ok "host-agent VM listeners are loopback-only"
+  else
+    bad "host-agent exposed non-loopback VM listener(s): $HA_NONLOOP"
+  fi
+else
+  bad "cannot determine $VM host-agent pid"
+fi
 
 echo
 echo "═══ 6. Proxy narrow path (NIN-273) ═══"

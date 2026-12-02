@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-02 (NIN-271 extends the NIN-270 nftables table with private/LAN destination blocking while preserving loopback proxy, Lima DNS, replies, and public egress; authenticated subnet-route proof remains a documented human gate; NIN-270: nftables enforces Tailscale inbound-only IPv4/IPv6 output; NIN-266: Tailscale installed from its signed official apt repo, autostarted, daemon proxy converged, and optional auth keys handed off with redaction; NIN-278: cron installed + enabled as a template contract; NIN-276: gh + nine-gh; NIN-274: Rust + global TypeScript; NIN-279: free-tts removed; NIN-263 audit refreshed and extended for NIN-273)
+Last updated: 2026-12-02 (NIN-272 extends the shared nftables table with default-deny INPUT/FORWARD, preserves Lima host SSH and same-account Tailscale ingress, and clears persisted Tailscale Serve/Funnel state at daemon start and keyed auth; authenticated external-peer proof remains a human gate; NIN-271 private/LAN destination blocking; NIN-270 Tailscale inbound-only output; NIN-266 signed Tailscale install/auth handoff; NIN-278 cron; NIN-276 gh/nine-gh; NIN-274 Rust/TypeScript; NIN-279 free-tts removal)
 
 ## Security audit
 
@@ -103,10 +103,17 @@ Current settings as of this writing:
   LAN access while guest loopback and conntracked replies remain usable. Only
   Lima gateway DNS (`192.168.5.2:{udp,tcp}/53`) and IPv6 neighbor-discovery/
   MLD control are exempted from the private block; public destinations remain
-  outside it. Generic verification checks
-  all effective rules read-only. This does not implement NIN-272 public-port
-  exposure policy. Real-key Tailscale peer and subnet-route proof remains a
-  human-invoked verification gate.
+  outside it. Generic verification checks all effective rules read-only.
+  **NIN-272 uses the same table** for `INPUT` and `FORWARD` default drop. It
+  permits loopback and conntrack replies, SSH only from Lima's `192.168.5.2`
+  gateway, required DHCP/IPv6 control packets, and same-account Tailscale peer
+  CIDRs on `tailscale0`. A dedicated reconciler resets Tailscale Serve and
+  Funnel whenever the daemon starts and immediately after keyed authentication,
+  removing persisted public HTTPS endpoints without changing tailnet login
+  state. Lima remains `networks: []`; implicit SSH is host-loopback-only, and
+  the sole permitted explicit forwarding entry is NIN-273's `ignore: true`
+  proxy port. Real-key same-account and external non-peer reachability remains
+  a human-invoked verification gate.
   NIN-276 also clones `nine-gh` → `/opt/nine-gh` ONCE at build time
   (marker-derived proxy env, no auto-detect; `safe.directory` granted
   for that root-owned path so every account can git-operate on it) and

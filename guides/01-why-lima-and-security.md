@@ -95,3 +95,31 @@ Lima 並非名不見經傳嘅個人小專案，而係現代雲原生基礎設施
 1. **VM 就算完全失陷（Compromised）**，黑客亦改唔到 Mac 上嘅任何重要文檔或設定。
 2. **VM 碰唔到 Mac 本地服務**，防止惡意代碼探測本機其他開發伺服器（例如本地資料庫、內部 API）。
 3. **VM 絕不對 LAN 廣播**，完全處於被動出站隔離狀態。
+
+## Public ingress policy (NIN-272)
+
+A guest process may bind `0.0.0.0`, but the kernel firewall drops new connections
+arriving on ordinary non-loopback interfaces. Guest `INPUT` and `FORWARD` use a
+default-drop policy. Only established traffic, guest loopback, Lima's gateway
+SSH path, required DHCP/IPv6 control, and same-account Tailscale peer traffic are
+allowed. Lima uses `networks: []`, implicit SSH is host-loopback-only, and
+explicit port forwarding is limited to NIN-273's ignored proxy-port entry.
+
+Tailscale Serve and Funnel are not enabled by default. Their persisted endpoint
+state is cleared when `tailscaled` starts and immediately after keyed
+authentication. This is an enforced policy: enabling either public proxy mode
+on this VM is temporary and will be reset on the next daemon start/auth path.
+Do not install a Cloudflare Tunnel. Direct same-account access remains
+available over `tailscale0` without Serve/Funnel.
+
+Generic verification checks effective rules and status without requiring a
+Tailscale account. To prove real public exclusion, a human with an authenticated
+VM must run from a same-account device and then from an independent, non-peer
+network:
+
+```bash
+sudo tailscale serve status
+sudo tailscale funnel status
+curl -fsS --max-time 5 http://<vm-tailnet-ip>:<allowed-test-port>/
+# Repeat the curl from an independent public network; it must fail.
+```

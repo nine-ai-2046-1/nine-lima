@@ -334,13 +334,18 @@ provision:
         echo "NIN-266: Tailscale authentication command returned but daemon is not running (state=$STATE)" >&2
         exit 1
       fi
+      # NIN-272: authentication can restore a daemon's persisted Serve/Funnel
+      # configuration. Reconcile immediately before reporting success so a
+      # stored public endpoint is not allowed to resume after a keyed login.
+      /usr/local/sbin/nine-lima-tailscale-no-public
       echo "NIN-266: Tailscale authenticated and running"
 
-  # --- Stage B.6: data — Tailscale + LAN guest firewall --------------------
+  # --- Stage B.6: data — Tailscale + LAN/public guest firewall --------------
   # NIN-270 permits inbound peer connections but prevents new peer output.
-  # NIN-271 extends the same destination policy so a guest process cannot
-  # initiate connections to LAN/private routes via NAT or Tailscale. Matching
-  # by destination preserves conntracked replies and permits guest loopback.
+  # NIN-271 blocks new private/LAN output. NIN-272 adds default-deny ingress
+  # and forwarding, while preserving loopback, Lima host SSH, conntrack, and
+  # authenticated same-account Tailscale peer ingress. Serve/Funnel state is
+  # reconciled separately because local-proxy traffic may use guest loopback.
   - mode: data
     path: /usr/local/sbin/nine-lima-tailscale-inbound-only
     owner: root:root
@@ -371,6 +376,37 @@ provision:
           type ipv6_addr
           flags interval
           elements = { fc00::/7, fe80::/10 }
+        }
+
+        chain input {
+          type filter hook input priority filter; policy drop;
+
+          # Guest-local services and replies are always usable. Replies cover
+          # host proxy requests, DNS, DHCP acknowledgements, and SSH sessions.
+          iifname "lo" counter accept
+          ct state established,related counter accept
+
+          # Lima forwards the host-only SSH listener through its user-mode NAT
+          # gateway. Permit only new SSH sourced by that fixed gateway; arbitrary
+          # gateway/LAN-originated services remain covered by policy drop.
+          iifname "eth0" ip saddr 192.168.5.2 tcp dport 22 ct state new counter accept
+
+          # Keep infrastructure boot/control traffic working without exposing an
+          # application service to the user-mode NAT or a future external NIC.
+          iifname "eth0" ip saddr 192.168.5.2 udp sport 67 udp dport 68 counter accept
+          ip6 nexthdr ipv6-icmp icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } counter accept
+          ip6 nexthdr ipv6-icmp icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept
+          udp dport 546 ip6 daddr fe80::/10 counter accept
+
+          # NIN-270's same-account peer access remains inbound-capable. Public
+          # Serve/Funnel endpoints are disabled independently at daemon start;
+          # this interface allowance never relies on public proxy state.
+          iifname "tailscale0" ip saddr 100.64.0.0/10 counter accept
+          iifname "tailscale0" ip6 saddr fd7a:115c:a1e0::/48 counter accept
+        }
+
+        chain forward {
+          type filter hook forward priority filter; policy drop;
         }
 
         chain output {
@@ -410,7 +446,9 @@ provision:
       EOF
 
       nft -f "$RULE_FILE"
-      echo "NIN-270/271 effective policy: Tailscale peer replies accepted; peer output rejected; NEW/untracked private output rejected off loopback; Lima gateway DNS and Quad100 exempt"
+      echo "NIN-270/271/272 effective policy: public input dropped; host SSH and same-account Tailscale input allowed; peer/private output constraints retained"
+      nft list chain inet "$TABLE" input
+      nft list chain inet "$TABLE" forward
       nft list chain inet "$TABLE" output
 
   - mode: data
@@ -432,6 +470,51 @@ provision:
 
       [Install]
       WantedBy=multi-user.target
+
+  - mode: data
+    path: /usr/local/sbin/nine-lima-tailscale-no-public
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # NIN-272: reconcile Tailscale's persisted public HTTPS proxy config.
+      # This resets only Serve/Funnel state; tailnet authentication and peer
+      # access remain unchanged. Run on every daemon start and after keyed auth.
+      set -euo pipefail
+
+      command -v tailscale >/dev/null
+      STATE="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))' 2>/dev/null || true)"
+      if [ "$STATE" != "Running" ]; then
+        echo "NIN-272: Tailscale backend state=$STATE; public Serve/Funnel unavailable until authenticated"
+        exit 0
+      fi
+
+      # Reset is deliberate: an older authenticated VM can carry public endpoint
+      # state in tailscaled's persisted configuration across boots. Removing it
+      # is required by the no-public-exposure policy; operators must not enable
+      # Serve/Funnel for this VM because the next start/auth reconcile clears it.
+      tailscale funnel reset
+      tailscale serve reset
+      echo "NIN-272: Tailscale Serve/Funnel public endpoint configuration reset"
+
+  - mode: data
+    path: /etc/systemd/system/nine-lima-tailscale-no-public.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Nine Lima Tailscale no-public Serve/Funnel policy
+      After=tailscaled.service
+      Requires=tailscaled.service
+      PartOf=tailscaled.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/nine-lima-tailscale-no-public
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=tailscaled.service
 
   # --- Stage C: system — 先收斂，後 apt（單一路徑，只 retry 唔 fallback）---
   - mode: system
@@ -554,17 +637,23 @@ provision:
       systemctl is-active tailscaled
       systemctl is-enabled tailscaled
 
-      # --- NIN-270/271: peer + LAN firewall (root, every boot) ---
-      # nftables is installed above. The dedicated table matches destination
-      # ranges, not only an interface: established replies remain allowed while
-      # fresh peer/private-destined output is rejected on protected paths.
-      # Applying before authentication makes the policy active even while
-      # Tailscale is NeedsLogin; the unit reapplies it idempotently every boot.
+      # --- NIN-270/271/272: peer + LAN + public ingress firewall ---------------
+      # nftables is installed above. The dedicated table preserves established
+      # replies while constraining fresh peer/private output and denying new
+      # public input except Lima's gateway SSH and same-account Tailscale input.
+      # Applying before authentication makes the policy active while NeedsLogin.
       systemctl daemon-reload
       systemctl enable --now nine-lima-tailscale-inbound-only.service
       systemctl is-active nine-lima-tailscale-inbound-only.service
       systemctl is-enabled nine-lima-tailscale-inbound-only.service
       nft list table inet nine_lima_tailscale >/dev/null
+
+      # NIN-272: clear persisted Tailscale Serve/Funnel endpoints at every boot.
+      # A NeedsLogin daemon is accepted and cannot expose a public endpoint;
+      # keyed authentication invokes the same reconciler before success.
+      systemctl enable --now nine-lima-tailscale-no-public.service
+      systemctl is-active nine-lima-tailscale-no-public.service
+      systemctl is-enabled nine-lima-tailscale-no-public.service
 
       # --- NIN-276: nine-gh clone + global ngh (build time, root) ---
       # gh ships from the SAME signed Ubuntu repos as the rest of the

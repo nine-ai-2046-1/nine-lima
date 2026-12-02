@@ -178,3 +178,32 @@ blocking established replies (breaks allowed inbound access); a second table
 permitted public paths).
 
 **Related:** NIN-270, NIN-271, NIN-272, NIN-273, D-004, F-04, F-05, F-24.
+
+## D-007 — 2026-12-02 — Deny public ingress in the existing firewall and reset Tailscale public proxies (NIN-272)
+
+**Decision:** Extend `inet nine_lima_tailscale` with INPUT and FORWARD base chains
+whose policies are `drop`. Preserve only loopback, conntrack replies, the narrow
+Lima gateway SSH path (`192.168.5.2` to guest TCP/22), required DHCP/IPv6
+control traffic, and same-account Tailscale IPv4/IPv6 peer sources arriving on
+`tailscale0`. Keep ordinary Lima networking at `networks: []`; the only explicit
+port-forward declaration may be NIN-273's `ignore: true` proxy-port exception.
+
+Tailscale Serve and Funnel are reconciled as a hard policy: run `reset` whenever
+`tailscaled` starts and immediately after keyed authentication. An
+unauthenticated backend is accepted because no public HTTPS proxy endpoint can
+operate until Tailscale is running and authenticated. The reconciler clears
+proxy endpoint state, not login state. A root operator who later enables
+Serve/Funnel must expect the next daemon start or keyed auth to remove it.
+
+Firewall interface acceptance is not used to authorize Funnel. Funnel traffic
+can terminate through a local Tailscale proxy or guest loopback, so persisted
+Serve/Funnel state is removed directly. Same-account direct peer access remains
+available for NIN-275 without a public proxy.
+
+**Alternatives rejected:** relying on package defaults (persisted config can
+survive); allowing all user-mode NAT ingress because services bind wildcard
+addresses; introducing a second INPUT firewall; forwarding all `tailscale0`
+sources without peer-CIDR checks; publishing Cloudflare Tunnel or any equivalent
+public tunnel.
+
+**Related:** NIN-266, NIN-270, NIN-271, NIN-272, NIN-273, NIN-275.
