@@ -154,3 +154,27 @@ for; Lima would still auto-forward the fixed guest port to the host same
 port unless ignored — same rendering problem, less honest state).
 
 **Related:** NIN-273, NIN-291, D-004.
+
+## D-006 — 2026-12-02 — Block guest LAN output in the existing nftables table (NIN-271)
+
+**Decision:** Extend the NIN-270 `inet nine_lima_tailscale` output table with
+private-destination sets. Reject NEW/untracked non-loopback output to RFC1918,
+IPv4 loopback/link-local/benchmark ranges, IPv6 ULA, and IPv6 link-local. Keep
+NIN-270's peer CIDRs and Quad100 behavior unchanged, allow guest `lo`, and
+permit only TCP/UDP port 53 to Lima's fixed `192.168.5.2` resolver gateway,
+plus IPv6 neighbor-discovery/MLD control messages.
+
+Destination matching is required because a private target can be reached
+through the default user-mode NAT path or a Tailscale subnet route. Established
+replies remain allowed by the base-chain default policy, preserving inbound
+same-account access. DHCP/IPv6 control traffic remains outside the explicit
+service matches. The policy is not a public-egress default deny, and it adds no
+input/public-exposure rule; those remain separate concerns (NIN-264/NIN-272).
+
+**Alternatives rejected:** matching only `tailscale0` (misses direct NAT);
+rejecting all private output including `lo` (breaks the NIN-273 proxy listener);
+blocking established replies (breaks allowed inbound access); a second table
+(ambiguous ordering); broad default-deny egress (outside NIN-271 and breaks
+permitted public paths).
+
+**Related:** NIN-270, NIN-271, NIN-272, NIN-273, D-004, F-04, F-05, F-24.

@@ -11,7 +11,7 @@
 # 或者手動（必須渲染占位符，否則 limactl template validate 會失敗）：
 #   sed "s/__NIN273_PROXY_PORT__/<port>/g" templates/hardened.yaml > ~/.lima/_templates/hardened.yaml
 #   # 或者（direct，冇 proxy）：
-#   sed '/NIN273-PORTFORWARDS-START/,/NIN273-PORTFORWARDS-END/d' templates/hardened.yaml > ~/.lima/_templates/hardened.yaml
+#   sed '/^# NIN273-PORTFORWARDS-START$/,/^# NIN273-PORTFORWARDS-END$/d' templates/hardened.yaml > ~/.lima/_templates/hardened.yaml
 #   limactl start template:hardened --name=<vm-name> --timeout 30m
 # （推薦一律用 scripts/create-vm.sh —佢會一並寫 marker）
 # 注意：上面第一個 sed 嘅 pattern 同占位符相同 — render 時會連註解一齊換，
@@ -336,22 +336,20 @@ provision:
       fi
       echo "NIN-266: Tailscale authenticated and running"
 
-  # --- Stage B.6: data — Tailscale inbound-only guest firewall -------------
-  # The guest may receive new connections from same-account Tailscale peers,
-  # but must not originate a new connection to a peer address. Matching by
-  # destination address (rather than tailscale0 alone) preserves conntracked
-  # replies on the same interface and covers both Tailscale address families.
+  # --- Stage B.6: data — Tailscale + LAN guest firewall --------------------
+  # NIN-270 permits inbound peer connections but prevents new peer output.
+  # NIN-271 extends the same destination policy so a guest process cannot
+  # initiate connections to LAN/private routes via NAT or Tailscale. Matching
+  # by destination preserves conntracked replies and permits guest loopback.
   - mode: data
     path: /usr/local/sbin/nine-lima-tailscale-inbound-only
     owner: root:root
     permissions: '0755'
     content: |
       #!/bin/bash
-      # NIN-270: idempotently enforce Tailscale peer-destination directionality.
-      # Tailscale address ranges:
-      #   IPv4 100.64.0.0/10 and IPv6 fd7a:115c:a1e0::/48, per the official
-      #   Tailscale reserved-addresses documentation. Quad100 local services
-      #   (100.100.100.100 and fd7a:115c:a1e0::53) are deliberately exempt.
+      # NIN-270: enforce Tailscale peer-destination directionality.
+      # NIN-271: reject NEW/untracked private/LAN output on non-loopback paths.
+      # Tailscale peer ranges and Quad100 remain owned by the NIN-270 rules.
       set -euo pipefail
 
       TABLE=nine_lima_tailscale
@@ -363,6 +361,18 @@ provision:
       fi
       cat >> "$RULE_FILE" <<EOF
       table inet $TABLE {
+        set nin_lan_v4 {
+          type ipv4_addr
+          flags interval
+          elements = { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15 }
+        }
+
+        set nin_lan_v6 {
+          type ipv6_addr
+          flags interval
+          elements = { fc00::/7, fe80::/10 }
+        }
+
         chain output {
           type filter hook output priority filter; policy accept;
 
@@ -374,17 +384,33 @@ provision:
           ip daddr 100.64.0.0/10 ct state established,related counter accept
           ip6 daddr fd7a:115c:a1e0::/48 ct state established,related counter accept
 
-          # Reject every other peer-destined locally originated packet. This
-          # includes NEW and prevents malformed/untracked packets bypassing
-          # the directional rule.
+          # Reject every other peer-destined locally originated packet. These
+          # NIN-270 rules intentionally also cover malformed/untracked packets.
           ip daddr 100.64.0.0/10 counter reject with icmpx type port-unreachable
           ip6 daddr fd7a:115c:a1e0::/48 counter reject with icmpx type port-unreachable
+
+          # Lima's system resolver uses 192.168.5.2. Permit DNS only on that
+          # endpoint; arbitrary TCP/UDP access to the NAT gateway remains
+          # covered by the private-destination reject below.
+          ip daddr 192.168.5.2 udp dport 53 counter accept
+          ip daddr 192.168.5.2 tcp dport 53 counter accept
+
+          # Preserve IPv6 neighbor discovery and MLD control. These messages
+          # use link-local/multicast destinations but carry no application
+          # service access; TCP/UDP to link-local addresses remains blocked.
+          ip6 nexthdr ipv6-icmp icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect, mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } counter accept
+
+          # NIN-271 blocks fresh LAN/private output on every non-loopback path.
+          # Loopback is deliberate: NIN-273's selected proxy listener lives at
+          # 127.0.0.1:<port>, and guest-local services must remain usable.
+          oifname != "lo" ip daddr @nin_lan_v4 ct state new,untracked counter reject with icmpx type port-unreachable
+          oifname != "lo" ip6 daddr @nin_lan_v6 ct state new,untracked counter reject with icmpx type port-unreachable
         }
       }
       EOF
 
       nft -f "$RULE_FILE"
-      echo "NIN-270 effective policy: accept peer replies; reject new/untracked peer output; IPv4 100.64.0.0/10; IPv6 fd7a:115c:a1e0::/48; Quad100 exempt"
+      echo "NIN-270/271 effective policy: Tailscale peer replies accepted; peer output rejected; NEW/untracked private output rejected off loopback; Lima gateway DNS and Quad100 exempt"
       nft list chain inet "$TABLE" output
 
   - mode: data
@@ -393,7 +419,7 @@ provision:
     permissions: '0644'
     content: |
       [Unit]
-      Description=Nine Lima Tailscale inbound-only output policy
+      Description=Nine Lima Tailscale inbound-only and private-LAN output policy
       DefaultDependencies=no
       Wants=network-pre.target
       After=network-pre.target
@@ -528,12 +554,12 @@ provision:
       systemctl is-active tailscaled
       systemctl is-enabled tailscaled
 
-      # --- NIN-270: Tailscale inbound-only firewall (root, every boot) ---
+      # --- NIN-270/271: peer + LAN firewall (root, every boot) ---
       # nftables is installed above. The dedicated table matches destination
-      # ranges, not only an interface: established replies remain allowed on
-      # tailscale0 while fresh peer-destined output is rejected. Applying this
-      # before authentication makes the policy active even when Tailscale is
-      # still NeedsLogin; the unit reapplies the idempotent script on every boot.
+      # ranges, not only an interface: established replies remain allowed while
+      # fresh peer/private-destined output is rejected on protected paths.
+      # Applying before authentication makes the policy active even while
+      # Tailscale is NeedsLogin; the unit reapplies it idempotently every boot.
       systemctl daemon-reload
       systemctl enable --now nine-lima-tailscale-inbound-only.service
       systemctl is-active nine-lima-tailscale-inbound-only.service

@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-02 (NIN-270: nftables enforces Tailscale inbound-only IPv4/IPv6 output while conntracked replies to inbound sessions remain allowed; real same-account peer proof is a documented human gate; NIN-266: Tailscale installed from its signed official apt repo, autostarted, daemon proxy converged, and create-vm auth keys handed off over stdin/file with redaction; real-key success is a documented human gate; NIN-278: cron installed + enabled as a template contract at build time, user-crontab (no-sudo) path proven, cron PAM/pam_env proxy-env nuance documented; NIN-276: gh + nine-gh clone + global `ngh` added to template/verify; NIN-274: build-time Rust toolchain + global TypeScript added to template/verify; NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
+Last updated: 2026-12-02 (NIN-271 extends the NIN-270 nftables table with private/LAN destination blocking while preserving loopback proxy, Lima DNS, replies, and public egress; authenticated subnet-route proof remains a documented human gate; NIN-270: nftables enforces Tailscale inbound-only IPv4/IPv6 output; NIN-266: Tailscale installed from its signed official apt repo, autostarted, daemon proxy converged, and optional auth keys handed off with redaction; NIN-278: cron installed + enabled as a template contract; NIN-276: gh + nine-gh; NIN-274: Rust + global TypeScript; NIN-279: free-tts removed; NIN-263 audit refreshed and extended for NIN-273)
 
 ## Security audit
 
@@ -29,7 +29,7 @@ installs the toolchain, and verifies the result.
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
-| `scripts/verify-vm.sh` | Verification: toolchain (incl. cron, NIN-278), outbound net, read-only mounts, NIN-270 nftables direction policy, network posture, NIN-273 proxy narrow path + isolation canaries, **template drift (section 7 → `check-template-drift.sh`, NIN-280)** |
+| `scripts/verify-vm.sh` | Verification: toolchain (incl. cron), outbound net, read-only mounts, NIN-270 peer direction + NIN-271 private/LAN nftables rules, network posture, NIN-273 proxy narrow path + isolation canaries, **template drift (section 7 → `check-template-drift.sh`)** |
 | `scripts/check-template-drift.sh` | NIN-280: **read-only** three-way drift detection — repo `templates/hardened.yaml` rendered with the marker port vs deployed `~/.lima/_templates/hardened.yaml` vs each instance `~/.lima/<name>/lima.yaml` (`limactl list`, field level). Exit 0 = clean, 1 = drift, 2 = usage error; never writes, never probes a port (D-005), no VM boot. Exposed as `lima-cli check-drift [name]` |
 | `scripts/build-and-deploy.sh` | Deploys CLI/template/guides/skills to their usage locations |
 | `templates/hardened.yaml` | The hardened Lima template (see below) |
@@ -95,10 +95,18 @@ Current settings as of this writing:
   device-local Quad100 (`100.100.100.100` and `fd7a:115c:a1e0::53`). Thus a
   same-account peer may initiate an authorized inbound session but the VM
   cannot initiate one. An active/enabled oneshot service enforces the policy
-  on every boot even while Tailscale is `NeedsLogin`; generic verification
-  checks the effective rules read-only. This does not implement NIN-271 LAN
-  blocking or NIN-272 public-exposure policy. Real-key authenticated peer
-  success is a human-invoked verification gate.
+  on every boot even while Tailscale is `NeedsLogin`. **NIN-271 extends this
+  same table** with `nin_lan_v4` (`10/8`, `172.16/12`, `192.168/16`, IPv4
+  loopback/link-local, and `198.18/15`) and `nin_lan_v6` (`fc00::/7` and
+  `fe80::/10`). NEW/untracked destinations in those sets are rejected only on
+  non-loopback output, covering Tailscale-advertised LAN routes and direct NAT
+  LAN access while guest loopback and conntracked replies remain usable. Only
+  Lima gateway DNS (`192.168.5.2:{udp,tcp}/53`) and IPv6 neighbor-discovery/
+  MLD control are exempted from the private block; public destinations remain
+  outside it. Generic verification checks
+  all effective rules read-only. This does not implement NIN-272 public-port
+  exposure policy. Real-key Tailscale peer and subnet-route proof remains a
+  human-invoked verification gate.
   NIN-276 also clones `nine-gh` → `/opt/nine-gh` ONCE at build time
   (marker-derived proxy env, no auto-detect; `safe.directory` granted
   for that root-owned path so every account can git-operate on it) and
@@ -123,7 +131,7 @@ Current settings as of this writing:
 
 Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
 
-- **F-04 (High)**: guest can reach LAN neighbours via NAT (NIN-271).
+- **F-04 (High)**: guest LAN initiation was reachable via NAT — **addressed by NIN-271** in the NIN-270 nftables table for RFC1918, loopback/link-local, benchmark, ULA, and IPv6 link-local destinations; synthetic routed proof covers the kernel path and real authenticated Tailscale subnet-route proof is a named human gate.
 - **F-05 (High)**: `hostLoopback: true` opens guest→Mac-loopback,
   guest→Mac-LAN-IP, and guest→guest lateral paths — **resolved by
   NIN-273**: new template sets `hostLoopback: false` and reaches Clash via
@@ -150,10 +158,10 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   + NIN-264** (verify must fail on posture regression, not print it) —
   corrected per review 2026-12-01; NIN-279 keeps only free-tts/edge-tts
   removal + its `verify-vm.sh` blast radius + skill pinning.
-- **F-06 (Medium)**: no guest firewall (NIN-264); **partially resolved by
-  NIN-270 for Tailscale peer destinations only** (dedicated nftables inbound-
-  only output policy), while LAN/public-exposure policy remains with
-  NIN-271/NIN-272. **F-12 (Medium)**:
+- **F-06 (Medium)**: no comprehensive guest firewall (NIN-264); **partially
+  resolved by NIN-270 for Tailscale peer destinations and NIN-271 for
+  private/LAN destinations** in one dedicated output table. General input and
+  public-exposure policy remains with NIN-272/related work. **F-12 (Medium)**:
   root-run unpinned npm install (NIN-268/275; the `pip install edge-tts`
   half was removed by NIN-279).
 - **F-09 (Low)**: patches flow but no CVE assurance (NIN-269;
@@ -161,8 +169,10 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
 - **F-18 (Low)**: no monitoring/detection (**GAP**).
 - **NIN-273 rework findings (2026-12-02)**: **F-19 (Medium)** one global
   proxy marker couples every VM's egress policy; **F-24 (Medium)**
-  proxy-only egress is advisory — nothing enforces it in-guest
-  (NIN-264); **F-20/F-21/F-23/F-25 (Low)** relay pid-kill identity,
+  proxy-only **public** egress remains advisory because a broader guest
+  default-deny is not implemented (NIN-264); NIN-271 independently blocks
+  private/LAN destinations even if proxy variables are bypassed;
+  **F-20/F-21/F-23/F-25 (Low)** relay pid-kill identity,
   upstream identity/port-squatting, relay connection limits, canary-B
   false alarm — all **open gaps with proposed dispositions in the audit**
   (no issues created); **F-22 (Low)** DNS rebinding accepted (D-004);

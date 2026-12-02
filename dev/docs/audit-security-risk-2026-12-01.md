@@ -197,10 +197,15 @@ Trust boundaries that hold (positive controls, proven this session):
   internal/LAN network".
 - **Mapping**: **NIN-271** (and its siblings NIN-270/272 for the Tailscale
   posture).
-- **Rework status (2026-12-02)**: **re-proven on a NEW-template VM** —
-  `ping -c1 -W1 10.129.12.2` from `nin273-proof` (hostLoopback: false,
-  NIN-273 template) → reachable. NIN-273's narrow path does **not** fix
-  LAN egress; finding unchanged, still High.
+- **Rework status (2026-12-02)**: this was **re-proven on a pre-NIN-271
+  new-template VM** — `ping -c1 -W1 10.129.12.2` from `nin273-proof`
+  (hostLoopback: false, NIN-273 template) was reachable. NIN-271 now extends
+  the NIN-270 nftables table to reject fresh non-loopback output to RFC1918,
+  IPv4 link-local/loopback/benchmark ranges, IPv6 ULA, and IPv6 link-local.
+  Guest loopback, Lima DNS, and IPv6 neighbor/MLD control remain narrow
+  exceptions. Existing
+  VMs retain the old exposure until recreated; real authenticated Tailscale
+  subnet-route proof remains a human gate.
 
 #### F-05 — hostLoopback:true opens three lateral paths (now closed by NIN-273 on new templates; old VMs keep them)
 - **Severity: High** (on old-template VMs) · Trust boundary · Network · Cross-issue tension
@@ -226,7 +231,9 @@ Trust boundaries that hold (positive controls, proven this session):
   - Live proof of closure on `nin273-proof`: canary A
     (`host.lima.internal:51398` → `000`), canary C (host LAN IP:9999 →
     `000`), fence canary B (proxy pivot → `403`), loopback-only binds for
-    9999/7891 — Appendix B.2.
+    9999/7891 — Appendix B.2. NIN-271 independently closes fresh private/LAN
+    output in the guest, including paths that do not use host loopback; it
+    does not replace the `hostLoopback: false` platform posture.
   - Residual posture per reviewer: **if a platform cannot turn
     `hostLoopback` off, fence it so only the proxy port is reachable** —
     not full loopback. Inter-VM reachability via host forwards is handled
@@ -238,13 +245,18 @@ Trust boundaries that hold (positive controls, proven this session):
 
 #### F-06 — Guest has no host-based firewall
 - **Severity: Medium** · Attack surface · Host hardening
-- **Evidence (live)**: `ufw status` → `Status: inactive`; no iptables rules
-  observed. Currently harmless because inbound is blocked at the NAT (B1),
-  but the moment Tailscale (NIN-266) or any inbound path is added, the guest
-  has no second layer.
-- **Impact**: defence-in-depth missing at the guest layer.
-- **Mapping**: **NIN-264** (establish default-deny egress/ingress rules in
-  guest before/with Tailscale).
+- **Evidence (live, original audit)**: `ufw status` → `Status: inactive`; no
+  iptables rules were observed. Tailscale (NIN-266) subsequently added an
+  inbound path, so the missing guest layer became relevant.
+- **Rework status (2026-12-02)**: no comprehensive default-deny firewall is
+  claimed, but NIN-270 now supplies Tailscale-peer OUTPUT directionality and
+  NIN-271 extends that same nftables table for private/LAN destinations. This
+  does not implement NIN-272 public-port controls or the broader NIN-264
+  ingress/egress policy.
+- **Impact**: defence-in-depth remains incomplete outside the two explicit
+  destination policies.
+- **Mapping**: **NIN-264** for comprehensive guest rules; NIN-270 and NIN-271
+  for the implemented destination policies.
 
 #### F-07 — Writable Mac mount present on running VM (documented unlock, absent from repo template)
 - **Severity: Low** · Trust boundary deviation
@@ -549,12 +561,13 @@ at HEAD `2633048` or commands from Appendix B.
   guest can simply unset `http_proxy` or dial raw sockets.
 - **Impact**: the "single path, no direct fallback" guarantee (D-004
   item 4) is enforced only for well-behaved, env-respecting tools at
-  *provisioning* time; at runtime a compromised guest bypasses Clash
-  entirely — losing egress routing/logging — and still reaches the LAN
-  (F-04).
-- **Mapping**: **NIN-264** (guest default-deny egress would make the
-  policy mandatory) — extends F-06 with NIN-273-specific live evidence;
-  cross-ref F-04.
+  *provisioning* time; at runtime a compromised guest can still bypass Clash
+  for a **public** destination and lose egress routing/logging. NIN-271 closes
+  the separate private/LAN bypass for its explicit destination sets (F-04),
+  but does not turn this into proxy-only public egress.
+- **Mapping**: **NIN-264** (guest default-deny public egress would make the
+  proxy policy mandatory); NIN-271 addresses the private-destination part
+  independently. Cross-ref F-04/F-06.
 
 #### F-25 — verify-vm canary B reports a dead path as an SSRF-fence breach
 - **Severity: Low** · Evidence honesty · Verification tooling
@@ -618,9 +631,10 @@ accepted consciously or newly scoped:
    behaviour.
 6. **Same-origin trust for non-pinned Lima combos** (F-03) and **unpinned
    npm/PyPI** (F-12) remain supply-chain exposure at build time.
-7. **(rework)** **Proxy-only egress is advisory** (F-24): without a guest
-   firewall (NIN-264), a compromised guest bypasses Clash at will; LAN
-   egress (F-04) persists regardless of the narrow path.
+7. **(rework)** **Proxy-only public egress remains advisory** (F-24): without
+   a broader guest default-deny policy (NIN-264), a compromised guest can
+   bypass Clash for public destinations. NIN-271 independently rejects its
+   private/LAN destination sets, including direct NAT and Tailscale routes.
 8. **(rework)** **Accepted NIN-273 residuals** (D-004 item 6 + this audit):
    DNS rebinding in the fence (F-22, Low); relay resource exhaustion
    across VMs (F-23, Low); upstream identity on loopback is
@@ -635,9 +649,9 @@ accepted consciously or newly scoped:
 | F-01 skill download no integrity | High | NIN-279 (pinning folded in) |
 | F-02 template three-way drift | Medium | **NIN-280** (confirmed exists; was GAP → sibling issue under NIN-260) — **detection implemented 2026-12-02** |
 | F-03 Lima pin narrow | Low | NIN-269 (accepted residual risk) |
-| F-04 guest reaches LAN | High | NIN-271 (w/ NIN-270, NIN-272) — re-proven on new template |
+| F-04 guest reaches LAN | High (old/pre-NIN-271 VMs) | NIN-271 private-destination output policy; real-key Tailscale subnet route remains a human proof gate |
 | F-05 hostLoopback lateral paths | High (old VMs) | NIN-273 (landed), NIN-264, NIN-267, NIN-280 |
-| F-06 no guest firewall | Medium | NIN-264 (also underpins F-24) |
+| F-06 no comprehensive guest firewall | Medium | NIN-264 for comprehensive policy; NIN-270/NIN-271 implemented destination-specific peer/LAN output rules |
 | F-07 writable `out/` mount | Low | NIN-265 |
 | F-08 passwordless sudo | High | NIN-268 (note: `proxy.sh:542` depends on it) |
 | F-09 no CVE assurance | Low | NIN-269 (`upgradePackages` now false — D-004) |

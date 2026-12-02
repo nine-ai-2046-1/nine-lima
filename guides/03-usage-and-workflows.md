@@ -139,16 +139,22 @@ unclaimed until a human performs these checks.
 
 ### Tailscale inbound-only policy (NIN-270)
 
-The guest has an nftables OUTPUT policy dedicated to Tailscale destinations. It
+The guest uses one nftables OUTPUT table for NIN-270 and NIN-271. NIN-270
 allows conntrack `established,related` replies, then rejects other output to
-peer addresses in IPv4 `100.64.0.0/10` and IPv6 `fd7a:115c:a1e0::/48`.
-Tailscale's documented device-local Quad100 endpoints remain allowed. The
-policy applies by destination range rather than by interface, is active before
-real authentication, and is not an input firewall. It therefore permits an
-authorized remote peer to initiate a VM connection while blocking a VM process
-from initiating one to that peer. Public internet and loopback are outside the
-table's matches. LAN blocking and public exposure remain owned by NIN-271 and
-NIN-272 respectively.
+Tailscale peer addresses in `100.64.0.0/10` and `fd7a:115c:a1e0::/48`; the
+device-local Quad100 endpoints remain allowed. NIN-271 adds sets for IPv4
+`10/8`, `172.16/12`, `192.168/16`, `127/8`, `169.254/16`, and `198.18/15`, plus
+IPv6 `fc00::/7` and `fe80::/10`. Fresh NEW/untracked traffic to those sets is
+rejected on non-loopback interfaces, by destination rather than by
+`tailscale0`, so direct NAT and Tailscale subnet routes are both covered.
+
+Guest `lo` traffic remains allowed, preserving the NIN-273
+`127.0.0.1:<proxy-port>` listener and guest-local services. TCP/UDP DNS to
+Lima's `192.168.5.2` resolver and IPv6 neighbor-discovery/MLD control are the
+narrow infrastructure exceptions. Conntracked replies are not rejected, so an
+authorized remote peer can initiate an inbound session;
+public internet is unchanged. The table is not an input firewall and does not
+claim NIN-272 public-port exposure enforcement.
 
 Auth-independent checks are:
 
@@ -159,6 +165,10 @@ limactl shell <name> -- sudo systemctl is-enabled \
   nine-lima-tailscale-inbound-only.service
 limactl shell <name> -- sudo nft list chain \
   inet nine_lima_tailscale output
+limactl shell <name> -- sudo nft list set \
+  inet nine_lima_tailscale nin_lan_v4
+limactl shell <name> -- sudo nft list set \
+  inet nine_lima_tailscale nin_lan_v6
 ```
 
 For the sole **human real-key inbound/outbound Tailscale peer proof**, use two
@@ -188,10 +198,25 @@ limactl shell <name> -- curl --noproxy '*' --max-time 5 \
 The first curl must succeed. The second must not succeed; a connection refused
 or unreachable result caused by the local reject is expected. Repeat the
 negative test with the peer's `fd7a:115c:a1e0::/48` address when IPv6 is
-available. Stop the temporary services afterward. Do not treat ACL failure or
-an unauthenticated peer as proof: the positive same-account check must pass
-first. This real transport proof remains human-invoked; no account key is
-stored in this repository.
+available.
+
+For the NIN-271 **human real-key subnet-route proof**, configure an authenticated
+tailnet device to advertise a known private LAN service and first confirm the
+route and service from that peer. Then, from the VM, all of these must fail to
+connect (replace the private addresses and port with the known service):
+
+```bash
+limactl shell <name> -- curl --noproxy '*' --max-time 5 http://<LAN-10-IP>:<PORT>/
+limactl shell <name> -- curl --noproxy '*' --max-time 5 http://<LAN-172-IP>:<PORT>/
+limactl shell <name> -- curl --noproxy '*' --max-time 5 http://<LAN-192-IP>:<PORT>/
+limactl shell <name> -- curl --noproxy '*' --max-time 5 'http://[<LAN-ULA-IP>]:<PORT>/'
+```
+
+Also repeat the positive peer-to-VM service test above. That positive control
+proves Tailscale transport and ACL admission; the VM-originated LAN failures
+then prove the local output policy rather than a disconnected route. Stop all
+temporary services afterward. This authenticated route proof remains
+human-invoked; no account key or tailnet detail is stored in this repository.
 
 ## 六、 Cron scheduling (NIN-278)
 
