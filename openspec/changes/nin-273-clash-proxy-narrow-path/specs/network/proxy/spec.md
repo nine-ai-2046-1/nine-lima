@@ -21,6 +21,18 @@ side effects.
   listener, tunnel data probe, guest `PROXY_URL`, sync-env expectation,
   verify checks) uses `9999` — no occurrence of a hardcoded `7890`
 
+#### Scenario: `start-vm` given — same marker contract, shared machinery
+
+- **WHEN** `lima-cli start-vm <name> --proxy 9999` runs for an existing
+  VM
+- **THEN** the marker records `present` with `port=9999` before
+  `limactl start`, and the running guest converges idempotently to
+  `http://127.0.0.1:9999` (apt/profile/environment rewritten in place,
+  no duplicate entries)
+- **AND** every downstream consumer uses `9999` exactly as for
+  `create-vm --proxy` — one shared marker mechanism, no second
+  implementation
+
 #### Scenario: flag absent — direct, even with a proxy listening
 
 - **WHEN** `lima-cli create-vm <name>` runs without `--proxy` while a
@@ -113,6 +125,14 @@ proxy configuration from a previous state.
 - **AND** no apt proxy configuration file exists in `/etc/apt/apt.conf.d`
 - **AND** no proxy environment variables are set in new login shells
 
+#### Scenario: `start-vm` without the flag — direct even while a proxy listens
+
+- **WHEN** `lima-cli start-vm <name>` runs without `--proxy` while a
+  proxy listener is up on any host port
+- **THEN** the marker records `absent`, any held tunnel and the relay
+  are torn down, stale guest proxy configuration is removed, and zero
+  connections reach the listening proxy (no detection probe)
+
 #### Scenario: State transition present → absent removes configuration
 
 - **WHEN** a VM previously provisioned with the marker `present` is
@@ -169,3 +189,11 @@ listeners, duplicate tunnels, or duplicate configuration entries.
   for the same VM with unchanged flag
 - **THEN** provisioning converges to the same guest configuration with no
   duplicate apt files, environment entries, or tunnels
+
+#### Scenario: start-vm run on an already-running VM
+
+- **WHEN** `lima-cli start-vm <name> --proxy <port>` runs again for the
+  same running VM with unchanged flag
+- **THEN** marker, relay, tunnel, and guest configuration converge to the
+  same state with no duplicates (`ensure` reports the tunnel already
+  functional; converge and sync-env are no-ops)

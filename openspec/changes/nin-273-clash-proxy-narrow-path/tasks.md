@@ -166,3 +166,63 @@
   anti-leak (stop fixture → apt fails on 9999), isolation canaries,
   idempotency (ensure ×2, sync-env ×2, create-vm re-run), sync-env bounce,
   verify both directions.
+
+## 9. Rework re-drive (2026-12-02): two-entry-point proof after NIN-291
+
+> The issue was reset to Backlog and re-driven against HEAD `fcc6b71`
+> (adds `scripts/start-vm.sh` + `lima-cli start-vm`, NIN-291 — the
+> issue's title entry point). Every item below was **re-run fresh** this
+> cycle against the current HEAD; prior-cycle results were re-validated
+> as prior art, not re-claimed. Live tests on `nin273-proof`; fixtures on
+> 7890 (hardcode canary) and 9999 (flag port) never killed.
+
+- [x] 9.1 Static re-validation at HEAD: no auto-detect anywhere — the
+  only `nc -z`/`/dev/tcp` calls health-gate the user-specified marker
+  port (`$PROXY_PORT`) or the fixed internal relay 7891, never scan to
+  decide state; port flows from `--proxy` → marker → ALL consumers
+  (relay upstream, `ssh -R` guest listener, tunnel data probe, converge
+  `PROXY_URL`, sync-env expectation, verify guest URL + canary C);
+  template renders `__NIN273_PROXY_PORT__` with zero hardcoded
+  `127.0.0.1:7890` URL in any consumer; `bash -n` on all six shell
+  scripts + `py_compile` on the relay clean.
+- [x] 9.2 Invalid-port matrix on BOTH entry points (`create-vm` and
+  `start-vm`: `abc`/`0`/`65536`/`7891`/missing value, plus `09999`
+  through `lima-cli`, `proxy.sh marker` misuse, removed `proxy detect`):
+  all rc=1 with a clear error; marker and rendered template
+  byte-identical afterwards; no VM created (zero side effects).
+- [x] 9.3 Entry point A — `lima-cli start-vm nin273-proof --proxy 9999`:
+  rc=0; marker `present port=9999`; `proxy.sh status` rc=0 (four-level
+  all yes); relay cmdline `proxy-relay.py 7891 9999`; tunnel
+  `-R 127.0.0.1:9999:127.0.0.1:7891`; guest
+  `http_proxy=http://127.0.0.1:9999`; fixture 9999 log +9 during the
+  run, explicit guest `curl http://example.com/` → 200 with fixture +2
+  (`GET http://example.com/` logged), fixture 7890 unchanged.
+- [x] 9.4 Entry point B — `create-vm nin273-proof --proxy 9999`
+  (idempotent re-run on the existing VM): rc=0, converge
+  `marker=present port=9999, path functional (HTTP 200 via proxy)`,
+  verify **RESULT: 27 passed, 0 failed** (standalone
+  `verify-vm.sh nin273-proof` re-run also 27/27).
+- [x] 9.5 Anti-leak without killing the fixture: guest apt conf is
+  proxy-only `Acquire::http::Proxy "http://127.0.0.1:9999"` (plus
+  profile.d + `/etc/environment` block, guest listener bound
+  `127.0.0.1:9999` only); forced-failure paths present in code —
+  converge `NIN-273 ANTI-LEAK` hard-fail (invalid port / path not
+  functional after bounded wait / marker missing), apt
+  `no direct fallback by design`, `ensure` anti-leak gate BEFORE
+  relay+tunnel, supervisor `Clash died → anti-leak: no direct fallback`.
+- [x] 9.6 Isolation canaries via `bash scripts/verify-vm.sh
+  nin273-proof`: A `host.lima.internal:49467 → 000`, B forced proxy
+  pivot `→ 403` (no SSH banner), C `10.129.13.222:9999 → 000`, bind
+  checks 9999/7891 loopback-only. `RESULT: 27 passed, 0 failed`.
+- [x] 9.7 No-detect negative (LAST state-flipping test; both fixtures
+  up, no flag): `start-vm nin273-proof` → marker `absent`, fixture
+  delta **9999=0, 7890=0** (zero probe traffic), guest proxy config
+  removed, sync-env cleared. Immediate restore in the same step:
+  `marker present 9999` → `ensure for-verify` → `status for-verify`
+  rc=0 + `nc` 9999/7890 OK → `start-vm nin273-proof --proxy 9999`
+  re-converge → final verify 27/27. Fixture 7890's whole-log HTTP
+  request count: **0** (only bare `nc -z` liveness probes ever).
+- [ ] 9.8 Post `[SUCCESS]` with per-criterion evidence + set
+  ReadyForReview (this cycle); archive only after reviewer acceptance.
+  Audit findings F-19/F-21/F-23/F-20/F-25/F-26 (commit `7b49c9f`) are
+  out of scope here — disposition pending with the project owner.
