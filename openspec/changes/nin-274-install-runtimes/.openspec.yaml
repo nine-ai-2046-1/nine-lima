@@ -1,0 +1,6 @@
+schema: spec-driven
+created: 2026-12-02
+goal: "Fresh VM nin274-test has python3/node/npm/npx/tsc/cargo/rustc
+  proven by real commands as non-root, verify-vm green (29 checks),
+  both template renders validate, no new outbound host and no port
+  probing introduced"

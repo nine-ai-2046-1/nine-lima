@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-02 (NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
+Last updated: 2026-12-02 (NIN-274: build-time Rust toolchain + global TypeScript added to template/verify; NIN-279: free-tts/edge-tts install removed from template, create-vm and verify-vm; earlier: NIN-263 rework — audit refreshed to current branch + extended to NIN-273 machinery)
 
 ## Security audit
 
@@ -63,11 +63,15 @@ Current settings as of this writing:
 - `upgradePackages: false` — apt upgrade moved into the system provision
   stage, AFTER proxy converge (no direct-first window).
 - Provisioning (system): converge proxy config FIRST, then install nodejs,
-  npm, python3, pip, venv, git, curl, ca-certificates, unzip from official
+  npm, python3, pip, venv, **rustc, cargo, rustfmt, clippy (NIN-274 —
+  signed Ubuntu repos, no rustup, no new outbound host)**, git, curl,
+  ca-certificates, unzip from official
   Ubuntu signed repos only; **single path** — proxy when marker=present
   (retry only, no direct fallback, loud failure), direct when absent.
-- Provisioning (user): installs `@opencode/cli` globally via npm (no version
-  pin), self-verifies; proxy env passed explicitly (`sudo env http_proxy=…`)
+- Provisioning (user): installs `@opencode/cli` **and `typescript` (NIN-274
+  — global `tsc` at build time)** globally via npm (no version
+  pin), self-verifies (`opencode --version`, `tsc --version`); proxy env
+  passed explicitly (`sudo env http_proxy=…`)
   when present. NIN-279: the `free-tts` venv + `edge-tts` symlink install
   was removed — new VMs do not get it.
 

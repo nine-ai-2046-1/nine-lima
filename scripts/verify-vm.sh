@@ -34,8 +34,11 @@ check_cmd() {
 check_cmd node     'node -v'
 check_cmd npm      'npm -v'
 check_cmd npx      'npx -v'
+check_cmd tsc      'tsc --version'
 check_cmd python3  'python3 --version'
 check_cmd pip3     'python3 -m pip --version | cut -d, -f1'
+check_cmd cargo    'cargo --version'
+check_cmd rustc    'rustc --version'
 check_cmd opencode 'opencode --version'
 check_cmd git      'git --version'
 

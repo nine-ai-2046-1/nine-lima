@@ -92,10 +92,11 @@ git clone https://github.com/user/repo.git
 | **Node.js** | `node -v` | `v24.19.0` | Ubuntu 官方簽名倉庫 |
 | **npm** | `npm -v` | `11.16.0` | 官方倉庫隨附 |
 | **npx** | `npx -v` | `11.16.0` | 官方倉庫隨附 |
+| **TypeScript** | `tsc --version` | `7.0.2` | npm 官方倉庫（NIN-274 build-time 全局安裝） |
 | **Python 3** | `python3 --version` | `3.14.8` | Ubuntu 官方倉庫 |
 | **Pip 3** | `pip3 --version` | `26.1.2` | Ubuntu 官方倉庫 |
 | **Git** | `git --version` | `2.55.0` | Ubuntu 官方倉庫 |
 | **GitHub CLI**| `gh --version` | `2.103.3` | GitHub 官方 GPG 倉庫 |
-| **Rust 語言** | `rustc --version`| `1.99.1` | 官方 Rustup 認證源 |
-| **Cargo 工具**| `cargo --version`| `1.99.1` | 官方 Rustup 認證源 |
+| **Rust 語言** | `rustc --version`| `1.97.1` | Ubuntu 官方簽名倉庫（NIN-274，非 Rustup） |
+| **Cargo 工具**| `cargo --version`| `1.97.1` | Ubuntu 官方簽名倉庫（NIN-274，非 Rustup） |
 | **Vim 編輯器**| `vim --version` | `9.2` | Ubuntu 官方倉庫 |

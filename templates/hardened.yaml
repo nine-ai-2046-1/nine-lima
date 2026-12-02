@@ -1,6 +1,7 @@
 # ==================================================================== #
 # HARDENED Lima template — "預設全封鎖，遇到阻礙先逐樣解鎖"
-# Ready-to-use: Ubuntu + Node.js/npm + Python3/pip + opencode
+# Ready-to-use: Ubuntu + Node.js/npm/TypeScript + Python3/pip + Rust
+# (cargo/rustc) + opencode
 #
 # 一鍵開箱（推薦）：只需要提供 VM 名稱
 #   ./scripts/create-vm.sh <vm-name>
@@ -247,9 +248,15 @@ provision:
 
       apt_install() {
         apt-get update -q
+        # NIN-274: Rust (cargo/rustc + rustfmt/clippy) comes from the SAME
+        # signed Ubuntu repos as the rest of the toolchain — build time,
+        # no runtime sudo, no new outbound host, no unpinned download
+        # (integrity-pin policy from NIN-279: apt signature verification
+        # satisfies it; rustup/static.rust-lang.org deliberately NOT used).
         apt-get install -y -q -o Acquire::Retries=10 \
           nodejs npm \
           python3 python3-pip python3-venv \
+          rustc cargo rustfmt rust-clippy \
           git curl ca-certificates unzip
       }
       ok=0
@@ -266,6 +273,8 @@ provision:
       command -v node
       command -v npm
       command -v python3
+      command -v cargo
+      command -v rustc
 
       # 系統更新（取代 upgradePackages；喺 proxy config 寫好之後先跑）
       apt-get upgrade -y -q -o Acquire::Retries=10 || true
@@ -319,11 +328,16 @@ provision:
 
       # opencode v2：官方 npm package @opencode/cli（不 pin 版本 = 跟 latest）
       # 注意：舊 package 'opencode-ai' 停滯喺 v1，唔好再用
+      # NIN-274: 'typescript' joins the SAME build-time npm install so the
+      # VM ships `tsc`/`tsserver` out of the box (TypeScript support must
+      # exist at install time, not be fetched on demand later). Same host
+      # (registry.npmjs.org) as @opencode/cli — no new outbound host.
       for i in 1 2 3; do
-        sudo "${NPM_PROXY_ARGS[@]}" npm install -g @opencode/cli --fetch-retries=5 && break
+        sudo "${NPM_PROXY_ARGS[@]}" npm install -g @opencode/cli typescript --fetch-retries=5 && break
         echo "npm attempt $i failed, retrying in 10s..."
         sleep 10
       done
       # NIN-279: free-tts/edge-tts install removed — new VMs do not get it.
       # 自我驗證（任一失敗即中止，cloud-init 會報 error 方便排查）
       opencode --version
+      tsc --version
