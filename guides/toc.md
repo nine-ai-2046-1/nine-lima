@@ -67,7 +67,9 @@ git clone https://github.com/nine-ai-2046-1/nine-lima.git && cd nine-lima
 ./scripts/install-lima.sh
 
 # 3. 一鍵開箱：只需要 VM 名稱
-./scripts/create-vm.sh my-app
+printf '%s' 'a-long-private-password' | ./scripts/create-vm.sh my-app \
+  --opencode-username opencode-user --opencode-password-stdin \
+  --opencode-port 4400
 
 # 4. 進入 VM 開工
 export PATH="$HOME/.local/bin:$PATH"
@@ -92,7 +94,17 @@ limactl shell my-app
   --cpus N           CPU 數
   --memory SIZE      記憶體（例如 4GiB）
   --disk SIZE        磁碟 GiB（thin provisioning，實際佔用按需）
+  --proxy PORT       Use the explicitly selected outbound proxy port
+  --opencode-username NAME
+  --opencode-password-stdin
+  --opencode-port PORT
 ```
+
+All three OpenCode options are required together. The password is read from
+stdin, never an argv value. OpenCode's managed backend remains on guest
+loopback; an authenticated gateway uses the supplied username/port and is
+reachable only through the existing same-account Tailscale firewall policy.
+No Lima forwarding, Serve, Funnel, or OpenTunnel endpoint is created.
 
 開箱完成時會自動跑 `verify-vm.sh`，全部 PASS 先算成功。
 

@@ -553,6 +553,17 @@ cmd_sync_env() { # $1 = vm
     fi
   fi
 
+  # NIN-275: a configured OpenCode service inherits the marker-derived
+  # user-manager environment only when started/restarted. Do not detect or
+  # derive proxy state here; restart configured units after the sync above.
+  if guest_ssh "$vm" 'systemctl --user is-enabled nine-lima-opencode-backend.service >/dev/null 2>&1'; then
+    if ! guest_ssh "$vm" 'systemctl --user restart nine-lima-opencode-backend.service nine-lima-opencode-access.service'; then
+      echo "sync-env[$vm]: ERROR OpenCode service restart failed after environment convergence" >&2
+      exit 1
+    fi
+    echo "sync-env[$vm]: configured OpenCode services restarted with marker=$state env"
+  fi
+
   echo "sync-env[$vm]: OK — session env, ControlMaster, user manager match marker=$state"
 }
 

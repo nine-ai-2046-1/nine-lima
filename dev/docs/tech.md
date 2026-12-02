@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-02 (NIN-272 extends the shared nftables table with default-deny INPUT/FORWARD, preserves Lima host SSH and same-account Tailscale ingress, and clears persisted Tailscale Serve/Funnel state at daemon start and keyed auth; authenticated external-peer proof remains a human gate; NIN-271 private/LAN destination blocking; NIN-270 Tailscale inbound-only output; NIN-266 signed Tailscale install/auth handoff; NIN-278 cron; NIN-276 gh/nine-gh; NIN-274 Rust/TypeScript; NIN-279 free-tts removal)
+Last updated: 2026-12-02 (NIN-275 adds latest unpinned OpenCode, a managed systemd user service, secure create-time credentials, authenticated tailnet-only access and proxy inheritance; NIN-272 default-deny INPUT/FORWARD and no public Tailscale endpoints; authenticated external-peer proof remains a human gate; NIN-271 private/LAN blocking; NIN-270 Tailscale inbound-only output; NIN-266 signed Tailscale install/auth handoff; NIN-278 cron; NIN-276 gh/nine-gh; NIN-274 Rust/TypeScript; NIN-279 free-tts removal)
 
 ## Security audit
 
@@ -24,9 +24,9 @@ installs the toolchain, and verifies the result.
 |---|---|
 | `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `check-drift`, `proxy` |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
-| `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy (ensure + guest converge + sync-env), optionally authenticates Tailscale from a redacted stdin/file/argument key handoff, runs verification (no skill downloads — NIN-279) |
-| `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT` (same contract as create-vm: 1-65535, 7891 reserved, no default, no auto-detect; invalid → error before any side effect); VM missing → clear error pointing at create-vm |
-| `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers / `status` / `stop` |
+| `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy, optionally authenticates Tailscale, optionally configures OpenCode credentials from secure stdin, and runs verification (no skill downloads — NIN-279) |
+| `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT`; configured OpenCode services restart after env convergence |
+| `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers and configured OpenCode restart / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
 | `scripts/verify-vm.sh` | Verification: toolchain (incl. cron), outbound net, read-only mounts, NIN-270 peer direction + NIN-271 private/LAN nftables rules, network posture, NIN-273 proxy narrow path + isolation canaries, **template drift (section 7 → `check-template-drift.sh`)** |
@@ -146,8 +146,13 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   LAN refused). Old-template VMs (e.g. `wallstreet`) keep the open paths
   until recreated (NIN-280).
 - **F-08 (High)**: passwordless `sudo` for the guest user (NIN-268).
-- **F-11 (High)**: `opencode serve` reachable from host and every guest,
-  password-only auth (NIN-275).
+- **F-11 (High)**: former `opencode serve` exposure to the host/guests —
+  addressed by NIN-275: managed OpenCode service remains loopback-only, a
+  separate user-authenticated gateway binds the requested guest port, and the
+  NIN-272 input table permits only same-account `tailscale0` ingress plus
+  explicit infrastructure exceptions; no host forwarding or public Tailscale
+  endpoint exists. The real authenticated peer/public-negative proof remains a
+  human gate.
 - **F-01 (High)**: ~~`create-vm.sh` downloads the free-tts skill from a
   mutable third-party URL with no SHA256 pin~~ **resolved by NIN-279
   (2026-12-02)**: the download was removed together with the free-tts

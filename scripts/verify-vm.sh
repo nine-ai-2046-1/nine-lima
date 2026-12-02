@@ -81,6 +81,30 @@ check_cmd public-ingress-firewall 'input="$(sudo -n nft list chain inet nine_lim
 check_cmd tailscale-no-public-service 'systemctl is-active nine-lima-tailscale-no-public.service | grep -qx active && systemctl is-enabled nine-lima-tailscale-no-public.service | grep -qx enabled && test -x /usr/local/sbin/nine-lima-tailscale-no-public && echo "Serve/Funnel reconciler active+enabled"'
 check_cmd tailscale-no-public-endpoints 'state="$(tailscale status --json 2>/dev/null | python3 -c '\''import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))'\'' 2>/dev/null || true)"; if [ "$state" != Running ]; then printf "%s (Serve/Funnel unavailable until authenticated)\n" "$state"; exit 0; fi; f="$(tailscale funnel status 2>&1 || true)"; s="$(tailscale serve status 2>&1 || true)"; ! printf "%s\n%s\n" "$f" "$s" | grep -qE "https://" || exit 1; echo "Running backend has no Tailscale HTTPS proxy endpoint"'
 
+# NIN-275: generic verification accepts an unconfigured VM, but once the
+# complete create-time credential contract is present it MUST be healthy.
+OC_STATE="$(run 'test -f "$HOME/.config/nine-lima/opencode-access.json" && echo configured || echo unconfigured')"
+if [ "$OC_STATE" = "configured" ]; then
+  check_cmd opencode-backend-service 'systemctl --user is-active nine-lima-opencode-backend.service | grep -qx active && systemctl --user is-enabled nine-lima-opencode-backend.service | grep -qx enabled && echo "OpenCode managed backend active+enabled"'
+  check_cmd opencode-access-service 'systemctl --user is-active nine-lima-opencode-access.service | grep -qx active && systemctl --user is-enabled nine-lima-opencode-access.service | grep -qx enabled && echo "OpenCode access gateway active+enabled"'
+  check_cmd opencode-service-mode 'p="$(systemctl --user show -p MainPID --value nine-lima-opencode-backend.service)"; tr "\000" " " < "/proc/$p/cmdline" | grep -q "opencode serve --service" || exit 1; echo "managed serve --service process"'
+  check_cmd opencode-credential-files 'test "$(stat -c %a "$HOME/.config/nine-lima/opencode-access.json")" = 600 && test "$(stat -c %a "$HOME/.config/opencode/service.json")" = 600 && echo "private credential files mode 0600"'
+  check_cmd opencode-bind 'python3 -c '\''import json,os; c=json.load(open(os.path.expanduser("~/.config/nine-lima/opencode-access.json"))); print(c["port"], c["backendPort"])'\'' | while read port backend; do ss -ltn | grep -qE "0[.]0[.]0[.]0:${port}[[:space:]]" && ss -ltn | grep -qE "127[.]0[.]0[.]1:${backend}[[:space:]]"; done && echo "gateway 0.0.0.0; backend 127.0.0.1"'
+  check_cmd opencode-auth 'python3 -c '\''import base64,json,os,urllib.error,urllib.request
+p=os.path.expanduser("~/.config/nine-lima/opencode-access.json"); c=json.load(open(p)); url=f"http://127.0.0.1:{c[chr(112)+chr(111)+chr(114)+chr(116)]}/api/info"
+def code(user, password):
+ r=urllib.request.Request(url)
+ if user is not None: r.add_header("Authorization", "Basic "+base64.b64encode(f"{user}:{password}".encode()).decode())
+ try: return urllib.request.urlopen(r, timeout=10).status
+ except urllib.error.HTTPError as e: return e.code
+values=(code(None,None), code(c["username"]+"-wrong",c["password"]+"-wrong"), code(c["username"],c["password"]))
+assert values==(401,401,200), values
+print("auth no/wrong/correct = 401/401/200")'\'''
+  check_cmd opencode-proxy-env 'p="$(systemctl --user show -p MainPID --value nine-lima-opencode-backend.service)"; env_now="$(tr "\000" "\n" < "/proc/$p/environ" | sed -n "s/^http_proxy=//p" | head -1)"; expected="${http_proxy:-}"; [ "$env_now" = "$expected" ] && printf "OpenCode inherited marker proxy env: %s\n" "${expected:-direct}"'
+else
+  ok "OpenCode service optional and unconfigured (credential flags not supplied)"
+fi
+
 # Section 2 retired by NIN-279 (free-tts/edge-tts checks removed); the
 # remaining section numbers are unchanged so existing "section 6/7"
 # cross-references in the docs stay correct.

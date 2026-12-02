@@ -15,8 +15,9 @@ git clone https://github.com/nine-ai-2046-1/nine-lima.git && cd nine-lima
 
 # 之後喺任何 project 目錄：
 cd ~/projects/my-app
-lima-cli create-vm          # 建加固 VM「my-app」（opencode/python/node 齊晒）
-lima-cli verify-vm          # 14 項驗證
+printf '%s' "$OPENCODE_PASSWORD" | lima-cli create-vm --opencode-username opencode-user --opencode-password-stdin --opencode-port 4400
+# Optional: add --proxy PORT explicitly for marker-driven outbound.
+lima-cli verify-vm          # toolchain + service/network verification
 limactl shell my-app        # 進入 VM
 ```
 

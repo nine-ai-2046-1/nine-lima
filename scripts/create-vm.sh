@@ -24,6 +24,13 @@ usage() {
                      Read the Tailscale auth key from a protected file
   --tailscale-auth-key-stdin
                      Read the Tailscale auth key from stdin (recommended)
+  --opencode-username NAME
+                     Basic-auth username for the OpenCode access gateway
+  --opencode-password-stdin
+                     Read the OpenCode password from stdin (required)
+  --opencode-port PORT
+                     Tailscale-only OpenCode access port (1024-65535)
+                     All three OpenCode options must be supplied together.
 EOF
   exit 1
 }
@@ -34,6 +41,8 @@ VM_NAME="$1"; shift
 CPUS=""; MEMORY=""; DISK=""
 PROXY_GIVEN=0; PROXY_PORT_OPT=""
 TAILSCALE_AUTH_GIVEN=0; TAILSCALE_AUTH_SOURCE=""; TAILSCALE_AUTH_KEY=""
+OPENCODE_GIVEN=0; OPENCODE_USERNAME=""; OPENCODE_PASSWORD=""
+OPENCODE_PASSWORD_STDIN=0; OPENCODE_PORT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --cpus)           CPUS="$2"; shift 2 ;;
@@ -70,6 +79,16 @@ while [ $# -gt 0 ]; do
     --tailscale-auth-key-stdin)
       [ "$TAILSCALE_AUTH_GIVEN" = 0 ] || { echo "ERROR: Tailscale auth key supplied more than once" >&2; exit 1; }
       TAILSCALE_AUTH_GIVEN=1; TAILSCALE_AUTH_SOURCE="stdin"; shift ;;
+    --opencode-username)
+      if [ $# -lt 2 ]; then echo "ERROR: --opencode-username requires a value" >&2; exit 1; fi
+      OPENCODE_GIVEN=1; OPENCODE_USERNAME="$2"; shift 2 ;;
+    --opencode-username=*) OPENCODE_GIVEN=1; OPENCODE_USERNAME="${1#*=}"; shift ;;
+    --opencode-password-stdin)
+      OPENCODE_GIVEN=1; OPENCODE_PASSWORD_STDIN=1; shift ;;
+    --opencode-port)
+      if [ $# -lt 2 ]; then echo "ERROR: --opencode-port requires a value" >&2; exit 1; fi
+      OPENCODE_GIVEN=1; OPENCODE_PORT="$2"; shift 2 ;;
+    --opencode-port=*) OPENCODE_GIVEN=1; OPENCODE_PORT="${1#*=}"; shift ;;
     *) echo "❌ 未知選項: $1"; usage ;;
   esac
 done
@@ -83,6 +102,42 @@ if [ "$PROXY_GIVEN" = 1 ]; then
     || [ "$PROXY_PORT_OPT" -gt 65535 ] || [ "$PROXY_PORT_OPT" = "7891" ]; then
     echo "❌ --proxy 唔啱：'$PROXY_PORT_OPT' — 需要 1-65535 整數（7891 係 SSRF relay 專用）" >&2
     echo "   冇預設值，唔會 fallback（Decision 2026-12-02）" >&2
+    exit 1
+  fi
+fi
+
+# NIN-275: OpenCode credentials are an all-or-nothing contract. Every value is
+# validated before template installation, marker writes, or VM access. Password
+# bytes arrive only on stdin and are never echoed, persisted in the proxy marker,
+# or supplied in a host/guest command argument.
+if [ "$OPENCODE_GIVEN" = 1 ]; then
+  if [ -z "$OPENCODE_USERNAME" ] || [ "$OPENCODE_PASSWORD_STDIN" -ne 1 ] \
+    || [ -z "$OPENCODE_PORT" ]; then
+    echo "ERROR: OpenCode requires --opencode-username NAME --opencode-password-stdin --opencode-port PORT together" >&2
+    exit 1
+  fi
+  if [ "$TAILSCALE_AUTH_SOURCE" = "stdin" ]; then
+    echo "ERROR: OpenCode and Tailscale cannot both read separate secrets from stdin; use --tailscale-auth-key-file for one value" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$OPENCODE_USERNAME" | grep -qE '^[A-Za-z0-9._-]{1,64}$'; then
+    echo "ERROR: invalid --opencode-username (expected [A-Za-z0-9._-], max 64)" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$OPENCODE_PORT" | grep -qE '^[1-9][0-9]{0,4}$' \
+    || [ "$OPENCODE_PORT" -lt 1024 ] || [ "$OPENCODE_PORT" -gt 65535 ] \
+    || [ "$OPENCODE_PORT" = "7891" ] || [ "$OPENCODE_PORT" = "49374" ] \
+    || { [ "$PROXY_GIVEN" = 1 ] && [ "$OPENCODE_PORT" = "$PROXY_PORT_OPT" ]; }; then
+    echo "ERROR: invalid --opencode-port '$OPENCODE_PORT' (1024-65535; 7891/49374 and the selected proxy port are reserved)" >&2
+    exit 1
+  fi
+  rc=0
+  IFS= read -r -d '' OPENCODE_PASSWORD < /dev/stdin || rc=$?
+  if [ "$rc" -ne 1 ] || [ -z "$OPENCODE_PASSWORD" ] \
+    || [ "${#OPENCODE_PASSWORD}" -lt 12 ] || [ "${#OPENCODE_PASSWORD}" -gt 4096 ] \
+    || [[ "$OPENCODE_PASSWORD" == *$'\n'* ]] || [[ "$OPENCODE_PASSWORD" == *$'\r'* ]] \
+    || [[ "$OPENCODE_PASSWORD" =~ [[:cntrl:]] ]]; then
+    echo "ERROR: invalid OpenCode password (12-4096 printable non-control bytes; value redacted)" >&2
     exit 1
   fi
 fi
@@ -320,6 +375,21 @@ if [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
     exit 1
   fi
   unset TAILSCALE_AUTH_KEY
+fi
+
+# 3.9) NIN-275: configure OpenCode managed service mode after proxy sync-env
+# so its systemd process inherits the selected proxy environment at first start.
+# The secret stays on stdin; the remote argv contains only username and port.
+if [ "$OPENCODE_GIVEN" = 1 ]; then
+  echo "==> OpenCode managed service configuration (password redacted)"
+  if ! printf '%s' "$OPENCODE_PASSWORD" \
+    | limactl shell "$VM_NAME" -- /usr/local/sbin/nine-lima-opencode-configure \
+        "$OPENCODE_USERNAME" "$OPENCODE_PORT"; then
+    unset OPENCODE_PASSWORD
+    echo "ERROR: OpenCode service configuration failed (password redacted)" >&2
+    exit 1
+  fi
+  unset OPENCODE_PASSWORD
 fi
 
 # 4) 驗證

@@ -340,7 +340,220 @@ provision:
       /usr/local/sbin/nine-lima-tailscale-no-public
       echo "NIN-266: Tailscale authenticated and running"
 
-  # --- Stage B.6: data — Tailscale + LAN/public guest firewall --------------
+  # --- Stage B.6: data — OpenCode managed service and tailnet access gateway ---
+  # NIN-275: OpenCode v2 fixes the HTTP Basic username to "opencode". Keep
+  # its managed service on loopback and expose a small authenticated user-side
+  # gateway on the create-vm-selected port. NIN-272's existing INPUT chain
+  # permits same-account Tailscale traffic and drops ordinary ingress.
+  - mode: data
+    path: /usr/local/libexec/nine-lima-opencode-access.js
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env node
+      'use strict';
+
+      const fs = require('fs');
+      const http = require('http');
+      const net = require('net');
+      const crypto = require('crypto');
+
+      const configPath = `${process.env.HOME}/.config/nine-lima/opencode-access.json`;
+      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const expected = Buffer.from(`${config.username}:${config.password}`);
+      const backendAuth = `Basic ${Buffer.from(`opencode:${config.password}`).toString('base64')}`;
+      const backendPort = Number(config.backendPort);
+      const listenPort = Number(config.port);
+
+      function authorized(header) {
+        if (typeof header !== 'string' || !header.startsWith('Basic ')) return false;
+        let supplied;
+        try {
+          supplied = Buffer.from(header.slice(6), 'base64');
+        } catch {
+          return false;
+        }
+        return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+      }
+
+      function reject(res) {
+        res.writeHead(401, {
+          'WWW-Authenticate': 'Basic realm="OpenCode"',
+          'Cache-Control': 'no-store',
+        });
+        res.end('authentication required\n');
+      }
+
+      const server = http.createServer((incoming, outgoing) => {
+        if (!authorized(incoming.headers.authorization)) return reject(outgoing);
+        const headers = { ...incoming.headers };
+        delete headers['proxy-authorization'];
+        headers.authorization = backendAuth;
+        headers.host = `127.0.0.1:${backendPort}`;
+        const request = http.request({
+          hostname: '127.0.0.1',
+          port: backendPort,
+          method: incoming.method,
+          path: incoming.url,
+          headers,
+        }, (response) => {
+          outgoing.writeHead(response.statusCode || 502, response.headers);
+          response.pipe(outgoing);
+        });
+        request.on('error', () => {
+          if (!outgoing.headersSent) outgoing.writeHead(502, { 'Cache-Control': 'no-store' });
+          outgoing.end('OpenCode backend unavailable\n');
+        });
+        incoming.pipe(request);
+      });
+
+      server.on('upgrade', (request, socket, head) => {
+        if (!authorized(request.headers.authorization)) {
+          socket.end('HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="OpenCode"\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        const backend = net.connect(backendPort, '127.0.0.1', () => {
+          const lines = [`${request.method} ${request.url} HTTP/1.1`];
+          for (const [name, value] of Object.entries(request.headers)) {
+            if (name === 'authorization' || name === 'proxy-authorization' || name === 'host') continue;
+            lines.push(`${name}: ${value}`);
+          }
+          lines.push(`Host: 127.0.0.1:${backendPort}`);
+          lines.push(`Authorization: ${backendAuth}`);
+          lines.push('', '');
+          backend.write(lines.join('\r\n'));
+          if (head.length) backend.write(head);
+          socket.pipe(backend).pipe(socket);
+        });
+        backend.on('error', () => socket.destroy());
+        socket.on('error', () => backend.destroy());
+      });
+
+      server.listen(listenPort, '0.0.0.0', () => {
+        console.log(`OpenCode access gateway listening on requested port ${listenPort}`);
+      });
+
+  - mode: data
+    path: /usr/local/sbin/nine-lima-opencode-configure
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # NIN-275: username/port arrive as non-secret arguments; password arrives
+      # only on stdin. The private config is mode 0600 and survives boot.
+      set -euo pipefail
+      umask 077
+
+      USERNAME="${1:-}"
+      PORT="${2:-}"
+      BACKEND_PORT=49374
+      if ! printf '%s' "$USERNAME" | grep -qE '^[A-Za-z0-9._-]{1,64}$'; then
+        echo "NIN-275: invalid OpenCode username" >&2
+        exit 2
+      fi
+      if ! printf '%s' "$PORT" | grep -qE '^[1-9][0-9]{0,4}$' \
+        || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ] \
+        || [ "$PORT" = "$BACKEND_PORT" ] || [ "$PORT" = "7891" ]; then
+        echo "NIN-275: invalid OpenCode port" >&2
+        exit 2
+      fi
+
+      rc=0
+      IFS= read -r -d '' PASSWORD < /dev/stdin || rc=$?
+      if [ "$rc" -ne 1 ] || [ -z "$PASSWORD" ] || [ "${#PASSWORD}" -lt 12 ] \
+        || [ "${#PASSWORD}" -gt 4096 ] || [[ "$PASSWORD" == *$'\n'* ]] \
+        || [[ "$PASSWORD" == *$'\r'* ]] || [[ "$PASSWORD" =~ [[:cntrl:]] ]]; then
+        echo "NIN-275: invalid OpenCode password (value redacted)" >&2
+        exit 2
+      fi
+
+      CONFIG_DIR="$HOME/.config/nine-lima"
+      ACCESS_CONFIG="$CONFIG_DIR/opencode-access.json"
+      SERVICE_DIR="$HOME/.config/opencode"
+      SERVICE_CONFIG="$SERVICE_DIR/service.json"
+      mkdir -p "$CONFIG_DIR" "$SERVICE_DIR"
+      export NIN275_USERNAME="$USERNAME" NIN275_PORT="$PORT"
+      export NIN275_BACKEND_PORT="$BACKEND_PORT"
+      printf '%s' "$PASSWORD" | python3 -c '
+      import json, os, pathlib, stat, sys
+      password = sys.stdin.read()
+      access = {
+          "username": os.environ["NIN275_USERNAME"],
+          "password": password,
+          "port": int(os.environ["NIN275_PORT"]),
+          "backendPort": int(os.environ["NIN275_BACKEND_PORT"]),
+      }
+      path = pathlib.Path(os.environ["HOME"]) / ".config/nine-lima/opencode-access.json"
+      tmp = path.with_name(path.name + ".tmp")
+      tmp.write_text(json.dumps(access, separators=(",", ":")) + "\n")
+      os.chmod(tmp, 0o600)
+      os.replace(tmp, path)
+      service = {}
+      service_path = pathlib.Path(os.environ["HOME"]) / ".config/opencode/service.json"
+      if service_path.exists():
+          service = json.loads(service_path.read_text() or "{}")
+      service.update({"hostname": "127.0.0.1", "port": int(os.environ["NIN275_BACKEND_PORT"]), "password": password, "remote": False})
+      tmp_service = service_path.with_name(service_path.name + ".tmp")
+      tmp_service.write_text(json.dumps(service, indent=2) + "\n")
+      os.chmod(tmp_service, 0o600)
+      os.replace(tmp_service, service_path)
+      '
+      unset PASSWORD NIN275_USERNAME NIN275_PORT NIN275_BACKEND_PORT
+      chmod 0700 "$CONFIG_DIR" "$SERVICE_DIR"
+      chmod 0600 "$ACCESS_CONFIG" "$SERVICE_CONFIG"
+
+      systemctl --user daemon-reload
+      systemctl --user enable --now nine-lima-opencode-backend.service
+      systemctl --user enable --now nine-lima-opencode-access.service
+      systemctl --user is-enabled nine-lima-opencode-backend.service | grep -qx enabled
+      systemctl --user is-enabled nine-lima-opencode-access.service | grep -qx enabled
+      systemctl --user is-active nine-lima-opencode-backend.service | grep -qx active
+      systemctl --user is-active nine-lima-opencode-access.service | grep -qx active
+      echo "NIN-275: OpenCode managed service configured (credentials redacted)"
+
+  - mode: data
+    path: /etc/systemd/user/nine-lima-opencode-backend.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Nine Lima OpenCode managed background service
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/bin/opencode serve --service
+      Restart=on-failure
+      RestartSec=2
+      NoNewPrivileges=yes
+      PrivateTmp=yes
+
+      [Install]
+      WantedBy=default.target
+
+  - mode: data
+    path: /etc/systemd/user/nine-lima-opencode-access.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Nine Lima authenticated OpenCode access gateway
+      Wants=nine-lima-opencode-backend.service
+      After=nine-lima-opencode-backend.service
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/bin/env node /usr/local/libexec/nine-lima-opencode-access.js
+      Restart=on-failure
+      RestartSec=2
+      NoNewPrivileges=yes
+      PrivateTmp=yes
+
+      [Install]
+      WantedBy=default.target
+
+  # --- Stage B.7: data — Tailscale + LAN/public guest firewall --------------
   # NIN-270 permits inbound peer connections but prevents new peer output.
   # NIN-271 blocks new private/LAN output. NIN-272 adds default-deny ingress
   # and forwarding, while preserving loopback, Lima host SSH, conntrack, and
@@ -627,6 +840,17 @@ provision:
       systemctl is-active cron
       systemctl is-enabled cron
 
+      # NIN-275: guest user services must start at boot without an interactive
+      # login. Resolve the normal interactive account by home/shell rather than
+      # assuming a fixed UID (Lima may use 501/1000/another UID per image).
+      LIMA_USER="$(awk -F: '$3 >= 1000 && $6 ~ /^\/home\// && $7 !~ /(nologin|false)$/ { print $1; exit }' /etc/passwd)"
+      if [ -z "$LIMA_USER" ]; then
+        echo "NIN-275: cannot resolve the guest user for systemd lingering" >&2
+        exit 1
+      fi
+      loginctl enable-linger "$LIMA_USER"
+      loginctl show-user "$LIMA_USER" -p Linger | grep -qx 'Linger=yes'
+
       # --- NIN-266: Tailscale installed + autostart (build time, root) ---
       # The proxy drop-in was converged before apt, so a package-started
       # daemon already uses the marker-selected path. These operations are
@@ -893,12 +1117,34 @@ provision:
       # VM ships `tsc`/`tsserver` out of the box (TypeScript support must
       # exist at install time, not be fetched on demand later). Same host
       # (registry.npmjs.org) as @opencode/cli — no new outbound host.
+      npm_ok=0
       for i in 1 2 3; do
-        sudo "${NPM_PROXY_ARGS[@]}" npm install -g @opencode/cli typescript --fetch-retries=5 && break
+        if sudo "${NPM_PROXY_ARGS[@]}" npm install -g @opencode/cli typescript --fetch-retries=5; then
+          npm_ok=1
+          break
+        fi
         echo "npm attempt $i failed, retrying in 10s..."
         sleep 10
       done
+      if [ "$npm_ok" -ne 1 ]; then
+        echo "NIN-275: latest @opencode/cli install/update failed after retries" >&2
+        exit 1
+      fi
       # NIN-279: free-tts/edge-tts install removed — new VMs do not get it.
-      # 自我驗證（任一失敗即中止，cloud-init 會報 error 方便排查）
-      opencode --version
+      # Self-verification: a missing/empty installed version is provisioning failure.
+      OPENCODE_VERSION="$(opencode --version)"
+      # Query the current registry dist-tag separately; the install is deliberately
+      # unpinned, and equality proves this boot did not retain an older global build.
+      if [ "$STATE" = "present" ]; then
+        OPENCODE_LATEST="$(sudo "${NPM_PROXY_ARGS[@]}" npm view @opencode/cli version --fetch-retries=5)"
+      else
+        OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
+      fi
+      OPENCODE_NORMALIZED="$(printf '%s\n' "$OPENCODE_VERSION" | awk '{print $NF}' | sed 's/^v//')"
+      if [ -z "$OPENCODE_VERSION" ] || [ -z "$OPENCODE_LATEST" ] \
+        || [ "$OPENCODE_NORMALIZED" != "$OPENCODE_LATEST" ]; then
+        echo "NIN-275: OpenCode latest-version verification failed (installed=${OPENCODE_NORMALIZED:-missing}, npm-latest=${OPENCODE_LATEST:-missing})" >&2
+        exit 1
+      fi
+      printf 'OpenCode installed at latest: %s\n' "$OPENCODE_VERSION"
       tsc --version

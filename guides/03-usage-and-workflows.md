@@ -230,9 +230,37 @@ read-only on every run (`crontab`, `cron-daemon` — 34 → 36 checks).
 ### Add / inspect / remove jobs — NO sudo required
 
 Job management is **user-level**: as the unprivileged guest user,
-plain `crontab` works with zero sudo/root — this is exactly the path
-OpenCode will drive later when it creates jobs per your request (the
-job creator itself is out of scope for NIN-278):
+plain `crontab` works with zero sudo/root — this is exactly the path OpenCode
+will use later when it creates jobs. The job creator itself is out of scope for
+NIN-278.
+
+OpenCode runs as a managed systemd user service when it was configured at
+create time. Use the secure credential contract (do not put the password in
+shell history):
+
+```bash
+printf '%s' "$OPENCODE_PASSWORD" | lima-cli create-vm my-app --proxy 9999 \
+  --opencode-username opencode-user --opencode-password-stdin \
+  --opencode-port 4400
+```
+
+The managed backend remains loopback-only. The gateway on port 4400 binds inside
+the guest but NIN-272 permits fresh ingress only from the `tailscale0` peer
+ranges; there is no Lima forwarding or public Tailscale endpoint.
+
+After Tailscale authentication, the exact human proof is:
+
+```bash
+VM_IP="$(limactl shell my-app -- tailscale ip -4 | head -1)"
+curl -fsS -u 'opencode-user:<password>' "http://$VM_IP:4400/api/info"
+# From a non-tailnet/public host this must time out/refuse:
+curl --connect-timeout 5 -u 'opencode-user:<password>' "http://$VM_IP:4400/api/info"
+```
+
+The second check is intentionally a human gate because a no-key disposable VM
+cannot authenticate as a real tailnet node.
+
+OpenCode can use the same user-level job path shown here:
 
 ```bash
 crontab -e               # edit your own crontab ($EDITOR)

@@ -73,6 +73,14 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
                      Read Tailscale auth key from a protected file
   --tailscale-auth-key-stdin
                      Read Tailscale auth key from stdin (recommended; no argv/history)
+  --opencode-username NAME
+                     External Basic-auth username for OpenCode access
+  --opencode-password-stdin
+                     Read OpenCode password from stdin (no argv/history)
+  --opencode-port PORT
+                     Tailscale-only OpenCode port (1024-65535; 7891, 49374,
+                     and the selected proxy port are reserved). Supply all
+                     three OpenCode options together.
   --dry-run          只顯示會建咩，唔真係建
 
 start-vm flags (passed to scripts/start-vm.sh; only starts EXISTING VMs):

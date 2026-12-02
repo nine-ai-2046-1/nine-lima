@@ -207,3 +207,29 @@ sources without peer-CIDR checks; publishing Cloudflare Tunnel or any equivalent
 public tunnel.
 
 **Related:** NIN-266, NIN-270, NIN-271, NIN-272, NIN-273, NIN-275.
+
+## D-008 — 2026-12-02 — Managed OpenCode behind an authenticated tailnet gateway (NIN-275)
+
+**Decision:** Install `@opencode/cli` unpinned at build time and run `opencode
+serve --service` as a systemd user service. OpenCode v2 fixes the backend HTTP
+Basic username to `opencode`, so its managed listener stays on `127.0.0.1` and a
+minimal Node gateway enforces the create-time username/password on the
+user-selected port. The gateway binds `0.0.0.0` only inside the guest; the
+existing NIN-272 INPUT policy is the sole network authority and permits fresh
+application ingress only from peer CIDRs on `tailscale0`. No Lima forwarding,
+Tailscale Serve/Funnel, OpenTunnel, or Cloudflare tunnel is created.
+
+Password input is required on stdin and persisted only in user-owned mode-0600
+configuration necessary for restart. Username/port are validated with the
+password before side effects. `proxy.sh sync-env` remains marker-authoritative
+and restarts already-configured OpenCode units after converging the systemd user
+manager environment. A real same-account tailnet positive and public negative
+remain human proof gates when no Tailscale key is available.
+
+**Alternatives rejected:** direct wildcard OpenCode binding (cannot customize
+upstream Basic username and broadens the application endpoint); Tailscale
+Serve/Funnel (public-proxy risk and contradicts NIN-272); Lima host forwarding
+(host-side exposure); standalone `opencode serve` (not the requested managed
+service mode).
+
+**Related:** NIN-268, NIN-270, NIN-271, NIN-272, NIN-273, NIN-275.
