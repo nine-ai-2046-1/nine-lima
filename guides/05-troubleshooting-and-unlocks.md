@@ -67,66 +67,33 @@ guest curl → 127.0.0.1:<port> (guest loopback, ssh -R 隧道)
 
 ---
 
-## 解鎖場景一：需要一個「可寫入」的輸出目錄
+## Filesystem unlock requests are rejected by the hardened baseline
 
-### 狀況：
-你在 VM 內編譯出產物（如 build 出來的 dist、產生的報告），希望直接放到 Mac 上查看，但 `~/lima-shared` 是唯讀的。
+The supported NIN-265 baseline has exactly one host-backed mount:
 
-### 安全解決方案（受控可寫目錄）：
-**不要直接把整個 Mac 家目錄設為可寫！** 正確做法是只開闢一個專用子目錄：
-
-1. **Mac 端建立輸出目錄**：
-   ```bash
-   mkdir -p ~/lima-shared/out
-   ```
-2. **在配置中追加獨立可寫掛載**：
-   在自定義 YAML 或現有 VM 實例配置（`~/.lima/<名稱>/lima.yaml`）中加入：
-   ```yaml
-   mounts:
-     - location: "~/lima-shared"
-       writable: false
-     - location: "~/lima-shared/out"
-       writable: true
-   ```
-3. 這樣既保護了其他代碼不被篡改，又允許將結果輸出至 `out` 目錄。
-
----
-
-## 解鎖場景二：需要在 VM 內部運行 Docker 容器
-
-### 狀況：
-你想在 VM 內部運行 `docker run`、`docker compose` 或測試容器鏡像。
-
-### 安全解決方案（用戶態 Rootless 容器）：
-Lima 原生支援在 Guest 內部啟用 containerd / Docker：
-
-1. 在模板 `hardened.yaml` 中將 containerd 改為用戶模式：
-   ```yaml
-   containerd:
-     user: true       # 啟用 rootless containerd / nerdctl
-     system: false
-   ```
-2. 重啟或重建 VM 後，即可在 VM 內部直接運行：
-   ```bash
-   lima nerdctl run --rm -p 8080:8080 nginx
-   ```
-   *注意：這是在 VM 內部跑容器，不會在 Mac 主機上留下任何特權 Daemon。*
-
----
-
-## 解鎖場景三：需要掛載其他特定代碼目錄
-
-### 狀況：
-你有些代碼放在 `/Users/IMTCRS/work/project-a`，不想複製到 `~/lima-shared`。
-
-### 安全解決方案：
-**單獨以唯讀方式追加該目錄**：
 ```yaml
+mountType: virtiofs
 mounts:
   - location: "~/lima-shared"
     writable: false
-  - location: "/Users/IMTCRS/work/project-a"
-    writable: false   # 堅持唯讀原則
+```
+
+Do not add a writable `out` mount, mount a host project path, enable Docker or
+containerd, or add SMB/NFS/SSHFS shares. These changes would cross the host or
+LAN filesystem boundary and cause `lima-cli verify-vm <name>` to fail. Copy an
+artifact out with an explicit, reviewed host-side operation instead of adding a
+writable mount. The VM's own disk remains writable.
+
+The template masks unused SMB, NFS, Docker, Podman, and containerd services and
+runs `nine-lima-filesystem-posture.service` at boot. The guard verifies one
+read-only virtiofs share and rejects network filesystem mounts and prohibited
+commands. Runtime root can still change guest configuration, so this control is
+not a claim against a guest-root attacker; NIN-268 removes runtime sudo/root.
+
+```bash
+# Read-only verification; no host-share modification is required.
+lima-cli verify-vm <name>
+limactl shell <name> -- /usr/local/sbin/nine-lima-filesystem-posture
 ```
 
 ---

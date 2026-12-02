@@ -41,6 +41,9 @@ base:
 
 # 2. 虛擬化驅動：Apple 原生 Virtualization.framework（避開 QEMU 相關 CVE）
 vmType: vz
+# Explicitly reject SSHFS/9p/gvproxy-style mount fallback; the NIN-265 runtime
+# guard accepts only the expected read-only virtiofs share.
+mountType: virtiofs
 
 # 3. 網絡隔離：停用外部網橋 (vmnet / socket_vmnet)，僅用戶模式 NAT 出站
 networks: []
@@ -55,6 +58,10 @@ networkOpts:
   hostLoopback: false
 
 # 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀
+# NIN-265 exact host-filesystem allowlist. No host home, SSH directory, project,
+# Docker, NFS, SMB, or SSHFS path is mounted. The guest-root residual remains
+# until NIN-268 removes runtime sudo/root; template and boot checks still hold
+# for the ordinary guest user and detect tampering on reboot.
 mounts:
   - location: "~/lima-shared"
     writable: false
@@ -277,7 +284,99 @@ provision:
       fi
       exit 0
 
-  # --- Stage B.5: data — root-only Tailscale auth handoff -------------------
+  # --- Stage B.5: data — filesystem isolation posture guard -----------------
+  - mode: data
+    path: /usr/local/sbin/nine-lima-filesystem-posture
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # NIN-265: fail closed when the single read-only host share is no longer
+      # the only virtiofs/network-filesystem exposure. Runtime root compromise
+      # can bypass guest controls; NIN-268 owns removal of sudo/root.
+      set -euo pipefail
+
+      FSTAB_FILE=/etc/fstab
+      MOUNT_TABLE_FILE=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --fstab) [ "$#" -ge 2 ] || { echo "NIN-265: --fstab requires a file" >&2; exit 2; }; FSTAB_FILE="$2"; shift 2 ;;
+          --mount-table) [ "$#" -ge 2 ] || { echo "NIN-265: --mount-table requires a file" >&2; exit 2; }; MOUNT_TABLE_FILE="$2"; shift 2 ;;
+          *) echo "NIN-265: unknown argument: $1" >&2; exit 2 ;;
+        esac
+      done
+
+      TMP_MOUNTS=""
+      cleanup() { [ -z "$TMP_MOUNTS" ] || rm -f "$TMP_MOUNTS"; }
+      trap cleanup EXIT INT TERM HUP
+      if [ -z "$MOUNT_TABLE_FILE" ]; then
+        TMP_MOUNTS="$(mktemp)"
+        findmnt -rn -o TARGET,FSTYPE,OPTIONS > "$TMP_MOUNTS"
+        MOUNT_TABLE_FILE="$TMP_MOUNTS"
+      fi
+      [ -r "$FSTAB_FILE" ] || { echo "NIN-265: cannot read fstab: $FSTAB_FILE" >&2; exit 1; }
+      [ -r "$MOUNT_TABLE_FILE" ] || { echo "NIN-265: cannot read mount table: $MOUNT_TABLE_FILE" >&2; exit 1; }
+
+      FSTAB_COUNT="$(awk '$3 == "virtiofs" { count++ } END { print count+0 }' "$FSTAB_FILE")"
+      [ "$FSTAB_COUNT" -eq 1 ] || { echo "NIN-265: expected one virtiofs fstab entry, found $FSTAB_COUNT" >&2; exit 1; }
+      FSTAB_LINE="$(awk '$3 == "virtiofs" { print $2 " " $4; exit }' "$FSTAB_FILE")"
+      printf '%s\n' "$FSTAB_LINE" | awk '
+        NF < 2 { exit 1 }
+        $1 !~ /\/lima-shared$/ { exit 1 }
+        "," $2 "," !~ /,ro,/ { exit 1 }
+      ' || { echo "NIN-265: fstab virtiofs entry is not the read-only lima-shared allowlist" >&2; exit 1; }
+
+      MOUNT_COUNT="$(awk '$2 == "virtiofs" { count++ } END { print count+0 }' "$MOUNT_TABLE_FILE")"
+      [ "$MOUNT_COUNT" -eq 1 ] || { echo "NIN-265: expected one runtime virtiofs mount, found $MOUNT_COUNT" >&2; exit 1; }
+      MOUNT_LINE="$(awk '$2 == "virtiofs" { print $1 " " $3; exit }' "$MOUNT_TABLE_FILE")"
+      printf '%s\n' "$MOUNT_LINE" | awk '
+        NF < 2 { exit 1 }
+        $1 !~ /\/lima-shared$/ { exit 1 }
+        "," $2 "," !~ /,ro,/ { exit 1 }
+      ' || { echo "NIN-265: runtime virtiofs mount is not the read-only lima-shared allowlist" >&2; exit 1; }
+
+      if awk '$2 ~ /^(9p|cifs|smb3|nfs|nfs4|fuse[.]sshfs|fuse[.]smbnetfs)$/ { print; found=1 } END { exit found ? 0 : 1 }' "$MOUNT_TABLE_FILE"; then
+        echo "NIN-265: unexpected network filesystem mount is active" >&2
+        exit 1
+      fi
+
+      for cmd in sshfs mount.cifs mount.smb3 mount.nfs showmount smbclient smbd nmbd nfsdcld exportfs dockerd docker podman ctr containerd; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+          echo "NIN-265: prohibited filesystem/container command is installed: $cmd" >&2
+          exit 1
+        fi
+      done
+      for unit in smbd.service nmbd.service nfs-server.service rpcbind.service docker.service docker.socket podman.service podman.socket containerd.service; do
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then
+          echo "NIN-265: prohibited sharing/container unit is active: $unit" >&2
+          exit 1
+        fi
+        if [ "$(systemctl is-enabled "$unit" 2>/dev/null || true)" = enabled ]; then
+          echo "NIN-265: prohibited sharing/container unit is enabled: $unit" >&2
+          exit 1
+        fi
+      done
+      echo "NIN-265: filesystem posture valid (one read-only lima-shared virtiofs mount; no network sharing/container exposure)"
+
+  - mode: data
+    path: /etc/systemd/system/nine-lima-filesystem-posture.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Nine Lima filesystem isolation posture
+      After=local-fs.target
+      RequiresMountsFor=/etc /usr/local
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/nine-lima-filesystem-posture
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+# --- Stage B.6: data — root-only Tailscale auth handoff -------------------
   - mode: data
     path: /usr/local/sbin/nine-lima-tailscale-auth
     owner: root:root
@@ -818,6 +917,21 @@ provision:
       command -v cargo
       command -v rustc
       command -v gh
+
+      # --- NIN-265: filesystem isolation controls (build time, root) ---
+      # Mask unused host/LAN filesystem sharing and container services. This
+      # catches accidental enablement on a provisioned image; guest root can
+      # still unmask or install arbitrary clients until NIN-268.
+      for unit in smbd.service nmbd.service nfs-server.service rpcbind.service \
+        docker.service docker.socket podman.service podman.socket containerd.service; do
+        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+        systemctl mask "$unit"
+      done
+      systemctl daemon-reload
+      systemctl enable --now nine-lima-filesystem-posture.service
+      systemctl is-active nine-lima-filesystem-posture.service
+      systemctl is-enabled nine-lima-filesystem-posture.service
+      /usr/local/sbin/nine-lima-filesystem-posture
 
       # --- NIN-278: cron installed + enabled at build time (root) ---
       # The Ubuntu cloud image ships cron installed/active/enabled today

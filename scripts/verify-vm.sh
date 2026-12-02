@@ -141,6 +141,101 @@ else
   ok "no evil file on Mac host"
 fi
 
+INSTANCE_YAML="$HOME/.lima/$VM/lima.yaml"
+MOUNT_BLOCK="$(awk '
+  /^mounts:[[:space:]]*/ { inside=1; next }
+  inside && /^[^[:space:]-]/ { exit }
+  inside { print }
+' "$INSTANCE_YAML" 2>/dev/null || true)"
+MOUNT_LOCATIONS="$(printf '%s\n' "$MOUNT_BLOCK" | sed -n 's/^[[:space:]]*-[[:space:]]*location:[[:space:]]*//p' | tr -d '"')"
+MOUNT_LOCATION_COUNT="$(printf '%s\n' "$MOUNT_LOCATIONS" | awk 'NF { count++ } END { print count+0 }')"
+if [ "$MOUNT_LOCATION_COUNT" -eq 1 ] \
+  && printf '%s\n' "$MOUNT_LOCATIONS" | grep -qxF '~/lima-shared' \
+  && [ "$(printf '%s\n' "$MOUNT_BLOCK" | grep -cE '^[[:space:]]*writable:[[:space:]]*false[[:space:]]*$')" -eq 1 ]; then
+  ok "Lima mounts: exact single ~/lima-shared read-only allowlist"
+else
+  bad "Lima mounts allowlist drifted: locations='$MOUNT_LOCATIONS'"
+fi
+if grep -qE '^mountType:[[:space:]]*virtiofs[[:space:]]*$' "$INSTANCE_YAML" 2>/dev/null; then
+  ok "Lima mountType: virtiofs explicitly selected (no SSHFS/9p fallback)"
+else
+  bad "Lima mountType is not explicitly virtiofs"
+fi
+FSTAB_VIRTIO="$(run 'findmnt --fstab --raw --noheadings --types virtiofs --output TARGET,OPTIONS')"
+FSTAB_VIRTIO_COUNT="$(printf '%s\n' "$FSTAB_VIRTIO" | awk 'NF { count++ } END { print count+0 }')"
+if [ "$FSTAB_VIRTIO_COUNT" -eq 1 ] \
+  && printf '%s\n' "$FSTAB_VIRTIO" | awk 'NF { ok = ($1 ~ "/lima-shared$" && "," $2 "," ~ /,ro,/); exit !ok }'; then
+  ok "guest fstab: exactly one read-only lima-shared virtiofs entry"
+else
+  bad "guest fstab does not contain the exact read-only virtiofs allowlist"
+fi
+VIRTIO_RUNTIME="$(run 'findmnt -rn -t virtiofs -o TARGET,FSTYPE,OPTIONS')"
+VIRTIO_RUNTIME_COUNT="$(printf '%s\n' "$VIRTIO_RUNTIME" | awk 'NF { count++ } END { print count+0 }')"
+if [ "$VIRTIO_RUNTIME_COUNT" -eq 1 ] \
+  && printf '%s\n' "$VIRTIO_RUNTIME" | awk 'NF { ok = ($1 ~ "/lima-shared$" && "," $3 "," ~ /,ro,/); exit !ok }'; then
+  ok "runtime mount: exactly one read-only lima-shared virtiofs mount"
+else
+  bad "runtime virtiofs mount allowlist drifted: $VIRTIO_RUNTIME"
+fi
+if run 'findmnt -rn -o TARGET,FSTYPE,OPTIONS | awk '\''$2 ~ /^(9p|cifs|smb3|nfs|nfs4|fuse[.]sshfs|fuse[.]smbnetfs)$/ { found=1 } END { exit found }'\'''; then
+  ok "no SMB/NFS/SSHFS/9p network filesystem is mounted"
+else
+  bad "unexpected SMB/NFS/SSHFS/9p network filesystem is mounted"
+fi
+if run 'findmnt -rn -t virtiofs -o OPTIONS | grep -Eq "(^|,)rw(,|$)"; test $? -ne 0'; then
+  ok "no writable virtiofs host mount"
+else
+  bad "a writable virtiofs host mount exists"
+fi
+if run 'test -x /usr/local/sbin/nine-lima-filesystem-posture && systemctl is-active --quiet nine-lima-filesystem-posture.service && /usr/local/sbin/nine-lima-filesystem-posture >/dev/null' >/dev/null; then
+  ok "guest filesystem posture guard is active and passes"
+else
+  bad "guest filesystem posture guard is missing, inactive, or failed"
+fi
+
+SHARED_TARGET="$(run 'findmnt -rn -t virtiofs -o TARGET')"
+if [ -n "$SHARED_TARGET" ] \
+  && run "test ! -e \"${SHARED_TARGET}/../.ssh\" && test ! -e \"${SHARED_TARGET}/../.config\" && test ! -e \"${SHARED_TARGET}/../Documents\" && echo share-parent-traversal-blocked" >/dev/null; then
+  ok "virtiofs path traversal cannot reach host home SSH/config/Documents"
+else
+  bad "virtiofs share parent exposes a host-sensitive path"
+fi
+
+HOST_PATH_CHECK=""
+for host_path in "$HOME/.ssh" "$HOME/.config" "$PWD"; do
+  printf -v quoted_path '%q' "$host_path"
+  HOST_PATH_CHECK+="[ ! -e $quoted_path ] && [ ! -L $quoted_path ] && "
+done
+if run "${HOST_PATH_CHECK}printf '%s\\n' host-sensitive-paths-absent" >/dev/null; then
+  ok "host home SSH/config/project paths are not exposed in the guest"
+else
+  bad "a known host-sensitive path is visible in the guest"
+fi
+for ssh_field in forwardAgent forwardX11 loadDotSSHPubKeys; do
+  if grep -qE "^[[:space:]]*${ssh_field}:[[:space:]]*false[[:space:]]*(#.*)?$" "$INSTANCE_YAML" 2>/dev/null; then
+    ok "SSH posture: $ssh_field is false"
+  else
+    bad "SSH posture: $ssh_field is not explicitly false"
+  fi
+done
+if run 'test -z "${SSH_AUTH_SOCK:-}" && test -z "${DISPLAY:-}" && echo forwarding-env-absent' >/dev/null; then
+  ok "guest session has no SSH agent or X11 forwarding environment"
+else
+  bad "guest session exposes SSH agent or X11 forwarding environment"
+fi
+
+FILESYSTEM_CLIENTS='sshfs mount.cifs mount.smb3 mount.nfs showmount smbclient smbd nmbd nfsdcld exportfs dockerd docker podman ctr containerd'
+if run "for cmd in $FILESYSTEM_CLIENTS; do command -v \"\$cmd\" >/dev/null 2>&1 && exit 1; done; echo filesystem-clients-absent" >/dev/null; then
+  ok "SMB/NFS/SSHFS/Docker/Podman/containerd clients and servers are absent"
+else
+  bad "a prohibited filesystem/container client or server is installed"
+fi
+if run 'for unit in smbd.service nmbd.service nfs-server.service rpcbind.service docker.service docker.socket podman.service podman.socket containerd.service; do systemctl is-active --quiet "$unit" 2>/dev/null && exit 1; [ "$(systemctl is-enabled "$unit" 2>/dev/null || true)" = enabled ] && exit 1; done; echo sharing-units-inactive' >/dev/null; then
+  ok "SMB/NFS/container sharing services are inactive and not enabled"
+else
+  bad "a filesystem/container sharing service is active or enabled"
+fi
+
 echo "═══ 5. Network posture ═══"
 HL="$(grep -E '^[[:space:]]*hostLoopback:' "$HOME/.lima/$VM/lima.yaml" 2>/dev/null | awk '{print $2}')"
 case "$HL" in

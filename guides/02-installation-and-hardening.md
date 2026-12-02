@@ -74,6 +74,8 @@ networkOpts:
   hostLoopback: false
 
 # 4. 存儲隔離：僅掛載單一指定資料夾，且強制唯讀
+# NIN-265: virtiofs is explicit so SSHFS/9p/gvproxy mount fallback is rejected.
+mountType: virtiofs
 mounts:
   - location: "~/lima-shared"
     writable: false

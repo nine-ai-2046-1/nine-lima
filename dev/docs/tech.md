@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-02 (NIN-275 adds latest unpinned OpenCode, a managed systemd user service, secure create-time credentials, authenticated tailnet-only access and proxy inheritance; NIN-272 default-deny INPUT/FORWARD and no public Tailscale endpoints; authenticated external-peer proof remains a human gate; NIN-271 private/LAN blocking; NIN-270 Tailscale inbound-only output; NIN-266 signed Tailscale install/auth handoff; NIN-278 cron; NIN-276 gh/nine-gh; NIN-274 Rust/TypeScript; NIN-279 free-tts removal)
+Last updated: 2026-12-03 (NIN-265 filesystem isolation adds an explicit virtiofs allowlist, boot guard, service masks, and mount/forwarding/host-path verification; NIN-275 adds latest unpinned OpenCode, a managed systemd user service, secure create-time credentials, authenticated tailnet-only access and proxy inheritance; NIN-272 default-deny INPUT/FORWARD and no public Tailscale endpoints; authenticated external-peer proof remains a human gate; NIN-271 private/LAN blocking; NIN-270 Tailscale inbound-only output; NIN-266 signed Tailscale install/auth handoff; NIN-278 cron; NIN-276 gh/nine-gh; NIN-274 Rust/TypeScript; NIN-279 free-tts removal)
 
 ## Security audit
 
@@ -29,7 +29,7 @@ installs the toolchain, and verifies the result.
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers and configured OpenCode restart / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
-| `scripts/verify-vm.sh` | Verification: toolchain (incl. cron), outbound net, read-only mounts, NIN-270 peer direction + NIN-271 private/LAN nftables rules, network posture, NIN-273 proxy narrow path + isolation canaries, **template drift (section 7 → `check-template-drift.sh`)** |
+| `scripts/verify-vm.sh` | Verification: toolchain (incl. cron), outbound net, exact NIN-265 read-only virtiofs/fstab/runtime/host-path/tooling/forwarding posture, NIN-270 peer direction + NIN-271 private/LAN nftables rules, network posture, NIN-273 proxy narrow path + isolation canaries, **template drift (section 7 → `check-template-drift.sh`)** |
 | `scripts/check-template-drift.sh` | NIN-280: **read-only** three-way drift detection — repo `templates/hardened.yaml` rendered with the marker port vs deployed `~/.lima/_templates/hardened.yaml` vs each instance `~/.lima/<name>/lima.yaml` (`limactl list`, field level). Exit 0 = clean, 1 = drift, 2 = usage error; never writes, never probes a port (D-005), no VM boot. Exposed as `lima-cli check-drift [name]` |
 | `scripts/build-and-deploy.sh` | Deploys CLI/template/guides/skills to their usage locations |
 | `templates/hardened.yaml` | The hardened Lima template (see below) |
@@ -59,10 +59,18 @@ Current settings as of this writing:
   system service does not inherit `/etc/environment`; the port changes only
   through explicit `--proxy` and the daemon restarts only when the drop-in
   changes. See guides/05 and design.md of `nin-273-clash-proxy-narrow-path`.
-- `mounts: ~/lima-shared` — single mount, **read-only**.
+- `mountType: virtiofs` plus `mounts: ~/lima-shared` — the exact single host
+  mount allowlist, **read-only**. NIN-265 installs a boot-time root-owned
+  `nine-lima-filesystem-posture` guard that rejects extra/writable virtiofs,
+  SMB/NFS/SSHFS/9p mounts, prohibited sharing/container commands, or enabled
+  sharing services. The default image masks SMB, NFS, Docker, Podman, and
+  containerd units. Generic verification separately checks Lima YAML, fstab,
+  the runtime mount table, sensitive host paths, and write failure without
+  writing the share. A guest with root can still alter guest state until
+  NIN-268 removes runtime sudo/root; no root-resistance is claimed here.
 - SSH: random local port bound to 127.0.0.1, no agent forwarding, no X11,
-  does not load host `~/.ssh` public keys.
-- `containerd` disabled (user and system).
+  and no loading of host `~/.ssh` public keys.
+- `containerd` is disabled (user and system) and its service is masked.
 - `upgradePackages: false` — apt upgrade moved into the system provision
   stage, AFTER proxy converge (no direct-first window).
 - Provisioning (system): converge proxy config FIRST, then install nodejs,

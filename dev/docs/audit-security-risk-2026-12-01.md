@@ -269,8 +269,13 @@ Trust boundaries that hold (positive controls, proven this session):
   the VM is compromised, attacker-controlled files land in a Mac-visible
   directory (risk only if something on the Mac later executes/opens them).
   Also an instance of F-02 drift.
-- **Mapping**: **NIN-265** (decide and document the writable-mount policy;
-  keep the unlock as explicit opt-in).
+- **Mapping**: **NIN-265** closes the supported baseline by declaring an exact
+  single read-only virtiofs allowlist, masking unused sharing/container
+  services, rejecting network-filesystem or writable host mounts at boot, and
+  making `verify-vm.sh` fail on mount, SSH-forwarding, host-path, or tooling
+  drift. The old writable unlock recipe is removed rather than treated as a
+  supported exception. This does not protect against an attacker that already
+  has guest root; NIN-268 owns runtime privilege removal.
 
 #### F-08 — Passwordless root inside the guest
 - **Severity: High** · Privilege · Residual risk
