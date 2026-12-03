@@ -5,26 +5,22 @@
 # Usage: ./scripts/check-template-drift.sh [vm-name]
 #
 # What it checks (NIN-280, audit finding F-02):
-#   L1  repo `templates/hardened.yaml` --render(marker port)--> deployed
-#       `~/.lima/_templates/hardened.yaml`
-#   L2  the expected render vs every instance `~/.lima/<name>/lima.yaml`
-#       enumerated with `limactl list` (field level: hostLoopback,
-#       propagateProxyEnv, vmType, mounts set, portForwards guestPort).
-#       Instances NOT built from the hardened template are SKIPped.
+#   L1  repo `templates/hardened.yaml` == deployed
+#       `~/.lima/_templates/hardened.yaml` (direct byte comparison)
+#   L2  repo `templates/hardened.yaml` vs every instance
+#       `~/.lima/<name>/lima.yaml` enumerated with `limactl list`
+#       (field level: hostLoopback, propagateProxyEnv, vmType, mounts set,
+#       and portForwards 1..65535 proto=any ignore=true with no active
+#       forwards). Instances NOT built from the hardened template are SKIPped.
 #
 # Why field-level for L2: limactl resolves/normalizes the template into
 # the instance file (`base:` expanded, indentation rewritten), so a byte
-# diff would report drift even on a perfectly consistent VM. The fields
-# compared are the ones create-vm.sh / start-vm.sh actually write or
-# that define the security posture.
+# diff would report drift even on a perfectly consistent VM.
 #
 # Contract:
-#   * READ-ONLY — writes only to a mktemp file. Never edits a template,
-#     an instance lima.yaml or the proxy marker. No VM is booted, no port
-#     is probed: the expected port comes ONLY from the marker's `port=`
-#     line (Decision 2026-12-02 / D-005 — no auto-detect).
-#   * The render mirrors create-vm.sh exactly (same two sed commands),
-#     so "expected deployed state" never diverges from the real writer.
+#   * READ-ONLY — never edits a template, an instance lima.yaml or the
+#     proxy marker. No VM is booted, no port is probed: marker validity
+#     comes ONLY from reading `~/lima-shared/.proxy-state` (D-005).
 #   * Idempotent and cheap: `limactl list` + file reads only.
 #
 # Exit codes: 0 = no drift, 1 = drift detected, 2 = usage/environment.
@@ -39,11 +35,10 @@ Usage: ./scripts/check-template-drift.sh [vm-name]
 
 Read-only three-way template drift check (NIN-280 / audit F-02):
   L1  repo templates/hardened.yaml  ==  ~/.lima/_templates/hardened.yaml
-      rendered with the marker's port (or the portForwards block removed
-      when the marker is `absent`) — the same render create-vm.sh does.
-  L2  expected render vs each instance ~/.lima/<name>/lima.yaml
+  L2  repo templates/hardened.yaml  ->  each instance ~/.lima/<name>/lima.yaml
       (limactl list; field level: hostLoopback, propagateProxyEnv,
-      vmType, mounts, portForwards guestPort vs marker port).
+      vmType, mounts, portForwards guestPortRange [1, 65535] proto=any
+      ignore=true with no active forwards).
 
   [vm-name]   optional: check L1 + only that VM (L2), instead of all.
 
@@ -91,7 +86,7 @@ if ! command -v limactl >/dev/null 2>&1; then
   exit 2
 fi
 
-# --- marker: the ONLY source of the expected port (D-005, never probed) ---
+# --- marker: read-only sanity check (D-005, never probed) ---
 MSTATE="missing"; MPORT=""
 if [ -f "$MARKER" ]; then
   MSTATE="$(head -1 "$MARKER" | tr -d '[:space:]')"
@@ -107,31 +102,21 @@ case "$MSTATE" in
       echo; echo "RESULT: $DRIFT drift, $CLEAN clean, $SKIP skipped"
       exit 1
     fi
-    echo "marker: present port=${MPORT} (from ${MARKER}) — expected render uses ${MPORT}"
+    echo "marker: present port=${MPORT} (from ${MARKER})"
     ;;
   absent)
-    echo "marker: absent (from ${MARKER}) — expected render has no portForwards block"
+    echo "marker: absent (from ${MARKER})"
     ;;
   *)
-    drift "marker missing: $MARKER — expected template/instance state is undefined"
-    hint "run: lima-cli create-vm <name> --proxy <port> (the marker is written only from the --proxy flag, D-005)"
+    drift "marker missing: $MARKER — expected host proxy policy state is undefined"
+    hint "run: lima-cli create-vm <name> [--proxy <port>] (the marker is written only from the --proxy flag, D-005)"
     echo; echo "RESULT: $DRIFT drift, $CLEAN clean, $SKIP skipped"
     exit 1
     ;;
 esac
 
-# --- expected deployed state = render(repo, marker) — same seds as create-vm.sh ---
-RENDERED="$(mktemp)"
-trap 'rm -f "$RENDERED"' EXIT
-if [ "$MSTATE" = "present" ]; then
-  sed "s/__NIN273_PROXY_PORT__/${MPORT}/g" "$TEMPLATE_SRC" > "$RENDERED"
-else
-  sed '/^# NIN273-PORTFORWARDS-START$/,/^# NIN273-PORTFORWARDS-END$/d' \
-    "$TEMPLATE_SRC" > "$RENDERED"
-fi
-
 # --- helpers -------------------------------------------------------
-val_of() { # $1=file $2=key  -> first value of "<key>:" at line start (comments excluded by pattern)
+val_of() { # $1=file $2=key -> first value of "<key>:" at line start (comments excluded)
   awk -v k="$2" '$0 ~ ("^[[:space:]]*" k ":") { print $2; exit }' "$1"
 }
 
@@ -150,20 +135,32 @@ mounts_of() { # $1=file -> one "location writable=<bool>" line per mount entry
   ' "$1"
 }
 
-pf_ports() { # $1=file -> every guestPort value inside the portForwards block
-  awk '
-    /^portForwards:/ { inf=1; next }
-    inf && /^[A-Za-z]/ { inf=0 }
-    inf && /guestPort:/ { for (i = 1; i <= NF; i++) if ($i == "guestPort:") print $(i+1) }
-  ' "$1"
-}
-
-pf_ignores() { # $1=file -> every ignore value inside the portForwards block
-  awk '
-    /^portForwards:/ { inf=1; next }
-    inf && /^[A-Za-z]/ { inf=0 }
-    inf && /ignore:/ { for (i = 1; i <= NF; i++) if ($i == "ignore:") print $(i+1) }
-  ' "$1"
+check_pf_valid() { # $1=file -> exit 0 iff portForwards has 1..65535 proto=any ignore=true and no active forwards
+  ruby -ryaml -e '
+    data = YAML.load_file(ARGV[0]) || {}
+    pf = data["portForwards"]
+    if !pf.is_a?(Array) || pf.empty?
+      puts "none"
+      exit 1
+    end
+    active = pf.reject { |r| r.is_a?(Hash) && r["ignore"] == true }
+    if !active.empty?
+      puts "active=#{active.inspect}"
+      exit 1
+    end
+    has_full = pf.any? do |r|
+      r["guestPortRange"] == [1, 65535] &&
+        r["proto"].to_s == "any" &&
+        r["ignore"] == true &&
+        r["guestIP"].to_s == "0.0.0.0" &&
+        r["guestIPMustBeZero"] == false
+    end
+    if !has_full
+      puts pf.inspect
+      exit 1
+    end
+    puts "ok"
+  ' "$1" 2>/dev/null
 }
 
 # ====================================================================
@@ -172,36 +169,21 @@ pf_ignores() { # $1=file -> every ignore value inside the portForwards block
 echo "[L1] repo template -> deployed template"
 if [ ! -f "$TEMPLATE_DST" ]; then
   drift "deployed template missing: ${TEMPLATE_DST}"
-  hint "run: lima-cli create-vm <name> --proxy ${MPORT:-<port>} (installs the rendered template)"
-elif cmp -s "$RENDERED" "$TEMPLATE_DST"; then
-  if [ "$MSTATE" = "present" ]; then
-    ok "deployed == render(repo, marker port=${MPORT}) — ${TEMPLATE_DST}"
-  else
-    ok "deployed == render(repo, marker=absent, portForwards block removed) — ${TEMPLATE_DST}"
-  fi
+  hint "run: bash scripts/build-and-deploy.sh (or lima-cli setup)"
+elif cmp -s "$TEMPLATE_SRC" "$TEMPLATE_DST"; then
+  ok "deployed == repo template — ${TEMPLATE_DST}"
 else
-  if [ "$MSTATE" = "present" ]; then
-    drift "deployed differs from render(repo, marker port=${MPORT}) — ${TEMPLATE_DST}"
-  else
-    drift "deployed differs from render(repo, marker=absent) — ${TEMPLATE_DST}"
-  fi
-  # diff exits 1 when files differ — keep going (|| true) so the summary
-  # and hints still print; the drift counter decides the final exit code.
-  DIFF_LINES="$(diff "$RENDERED" "$TEMPLATE_DST" | wc -l | tr -d ' ' || true)"
-  printf '      diff: %s line(s) differ (expected vs deployed)\n' "$DIFF_LINES"
-  diff -u "$RENDERED" "$TEMPLATE_DST" | sed -n '3,22p' | sed 's/^/      /' || true
-  hint "re-render the deployed template (create-vm/start-vm do this on every run):"
-  if [ "$MSTATE" = "present" ]; then
-    hint "sed 's/__NIN273_PROXY_PORT__/${MPORT}/g' templates/hardened.yaml > ${TEMPLATE_DST}"
-  else
-    hint "sed '/^# NIN273-PORTFORWARDS-START\$/,/^# NIN273-PORTFORWARDS-END\$/d' templates/hardened.yaml > ${TEMPLATE_DST}"
-  fi
+  drift "deployed differs from repo template — ${TEMPLATE_DST}"
+  DIFF_LINES="$(diff "$TEMPLATE_SRC" "$TEMPLATE_DST" | wc -l | tr -d ' ' || true)"
+  printf '      diff: %s line(s) differ (repo vs deployed)\n' "$DIFF_LINES"
+  diff -u "$TEMPLATE_SRC" "$TEMPLATE_DST" | sed -n '3,22p' | sed 's/^/      /' || true
+  hint "redeploy template: bash scripts/build-and-deploy.sh"
 fi
 
 # ====================================================================
-# L2 — expected render vs each instance lima.yaml
+# L2 — expected template vs each instance lima.yaml
 # ====================================================================
-echo "[L2] expected render -> instance lima.yaml"
+echo "[L2] expected template -> instance lima.yaml"
 if [ -n "$VM_ONLY" ]; then
   NAMES="$VM_ONLY"
   if [ ! -f "$HOME/.lima/${VM_ONLY}/lima.yaml" ]; then
@@ -216,21 +198,19 @@ else
   fi
 fi
 
-# expected field values come from the rendered repo template
-EXP_HL="$(val_of "$RENDERED" hostLoopback)"
-EXP_PPE="$(val_of "$RENDERED" propagateProxyEnv)"
-EXP_VT="$(val_of "$RENDERED" vmType)"
-EXP_MOUNTS="$(mounts_of "$RENDERED")"
+EXP_HL="$(val_of "$TEMPLATE_SRC" hostLoopback)"
+EXP_PPE="$(val_of "$TEMPLATE_SRC" propagateProxyEnv)"
+EXP_VT="$(val_of "$TEMPLATE_SRC" vmType)"
+EXP_MOUNTS="$(mounts_of "$TEMPLATE_SRC")"
 
 # shellcheck disable=SC2086
 for name in $NAMES; do
   IY="$HOME/.lima/$name/lima.yaml"
   if [ ! -f "$IY" ]; then
     drift "$name: limactl lists it but $IY is missing"
-    hint "re-create the instance: lima-cli create-vm ${name} --proxy ${MPORT:-<port>}"
+    hint "re-create the instance: lima-cli create-vm ${name}${MPORT:+ --proxy ${MPORT}}"
     continue
   fi
-  # not built from the hardened template -> out of scope, not drift
   if ! grep -q 'HARDENED Lima template' "$IY"; then
     skip "$name: not built from the hardened template (no template header) — $(head -1 "$IY" | cut -c1-60)"
     continue
@@ -243,15 +223,13 @@ for name in $NAMES; do
   ACT_MOUNTS="$(mounts_of "$IY")"
 
   # -- posture fields ------------------------------------------------
-  if [ -n "$EXP_HL" ]; then
-    if [ "$ACT_HL" != "$EXP_HL" ]; then
-      if [ -z "$ACT_HL" ]; then
-        drift "$name: hostLoopback unset (Lima builtin default applies) != ${EXP_HL} (template)"
-      else
-        drift "$name: hostLoopback: ${ACT_HL} != ${EXP_HL} (template)"
-      fi
-      hint "stale-template instance (predates the NIN-273 posture) — recreate: lima-cli create-vm ${name} --proxy ${MPORT:-<port>} (never hand-edit a running VM's lima.yaml)"
+  if [ -n "$EXP_HL" ] && [ "$ACT_HL" != "$EXP_HL" ]; then
+    if [ -z "$ACT_HL" ]; then
+      drift "$name: hostLoopback unset (Lima builtin default applies) != ${EXP_HL} (template)"
+    else
+      drift "$name: hostLoopback: ${ACT_HL} != ${EXP_HL} (template)"
     fi
+    hint "stale-template instance (predates the NIN-273 posture) — recreate: lima-cli create-vm ${name}${MPORT:+ --proxy ${MPORT}} (never hand-edit a running VM's lima.yaml)"
   fi
   if [ -n "$EXP_PPE" ] && [ "$ACT_PPE" != "$EXP_PPE" ]; then
     if [ -z "$ACT_PPE" ]; then
@@ -259,7 +237,7 @@ for name in $NAMES; do
     else
       drift "$name: propagateProxyEnv: ${ACT_PPE} != ${EXP_PPE} (template)"
     fi
-    hint "posture drift — recreate: lima-cli create-vm ${name} --proxy ${MPORT:-<port>}"
+    hint "posture drift — recreate: lima-cli create-vm ${name}${MPORT:+ --proxy ${MPORT}}"
   fi
   if [ -n "$EXP_VT" ] && [ "$ACT_VT" != "$EXP_VT" ]; then
     if [ -z "$ACT_VT" ]; then
@@ -267,7 +245,7 @@ for name in $NAMES; do
     else
       drift "$name: vmType: ${ACT_VT} != ${EXP_VT} (template)"
     fi
-    hint "posture drift — recreate: lima-cli create-vm ${name} --proxy ${MPORT:-<port>}"
+    hint "posture drift — recreate: lima-cli create-vm ${name}${MPORT:+ --proxy ${MPORT}}"
   fi
 
   # -- mounts set ----------------------------------------------------
@@ -278,26 +256,15 @@ for name in $NAMES; do
     hint "extra/removed mount vs the template — drop it, or accept it as a documented unlock (guides/05); recreate to return to the template posture"
   fi
 
-  # -- portForwards vs the marker port (create-vm/start-vm patch semantics) --
-  if [ "$MSTATE" = "present" ]; then
-    PFS="$(pf_ports "$IY")"
-    PFI="$(pf_ignores "$IY")"
-    if ! printf '%s\n' "$PFS" | grep -qx "$MPORT"; then
-      drift "$name: portForwards guestPort mismatch — expected guestPort: ${MPORT} + ignore: true (marker=present), found: $(printf '%s' "${PFS:-none}" | paste -sd ',' -)"
-      hint "re-run: lima-cli start-vm ${name} --proxy ${MPORT} (re-patches the instance portForwards; the instance file is resolved at creation)"
-    elif ! printf '%s\n' "$PFI" | grep -qx "true"; then
-      drift "$name: portForwards entry for guestPort ${MPORT} lacks ignore: true — Lima would auto-forward the guest listener onto the host proxy port"
-      hint "re-run: lima-cli start-vm ${name} --proxy ${MPORT} (re-patches the instance portForwards)"
-    fi
-  else
-    if grep -q '^portForwards:' "$IY"; then
-      drift "$name: stale portForwards block (marker=absent — direct outbound, no listener to protect)"
-      hint "re-run: lima-cli start-vm ${name} (removes the block when the marker is absent)"
-    fi
+  # -- portForwards: require 1..65535 proto=any ignore=true & no active forwards --
+  PF_DESC=""
+  if ! PF_DESC="$(check_pf_valid "$IY")"; then
+    drift "$name: portForwards mismatch — expected guestPortRange [1, 65535] + proto: any + ignore: true with no active forwards, found: ${PF_DESC:-invalid}"
+    hint "re-run: lima-cli start-vm ${name}${MPORT:+ --proxy ${MPORT}} (synchronizes instance portForwards + provision)"
   fi
 
   if [ "$DRIFT" -eq "$BEFORE" ]; then
-    ok "$name: consistent — hostLoopback/propagateProxyEnv/vmType/mounts/portForwards match the rendered template (marker ${MSTATE}${MPORT:+ port=${MPORT}})"
+    ok "$name: consistent — hostLoopback/propagateProxyEnv/vmType/mounts/portForwards match template"
   fi
 done
 

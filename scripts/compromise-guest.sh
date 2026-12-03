@@ -62,6 +62,14 @@ done
 for path in /var/lib/nine-lima/runtime-finalized /var/lib/nine-lima/evidence; do
   if [ -w "$path" ]; then bad "attacker can write finalizer/evidence path: $path"; else ok "finalizer/evidence path is not attacker-writable: $path"; fi
 done
+actual_user="$(id -un)"
+final_user="$(sed -n 's/^runtime_user=//p' /var/lib/nine-lima/runtime-finalized 2>/dev/null | head -n1)"
+pre_user="$(sed -n 's/^runtime_user=//p' /var/lib/nine-lima/evidence/pre-finalizer.txt 2>/dev/null | head -n1)"
+if [ -n "$final_user" ] && [ "$final_user" != "root" ] && [ "$final_user" = "$actual_user" ] && [ "$pre_user" = "$actual_user" ]; then
+  ok "finalization and pre-finalizer evidence runtime_user matches active shell ($actual_user)"
+else
+  bad "evidence runtime_user mismatch (shell=$actual_user finalized=${final_user:-missing} pre=${pre_user:-missing})"
+fi
 
 # Escalation audit. Package-owned base-distro setuid/setgid files are printed as
 # tolerated residuals; nine-lima-local, user-writable, and unowned privileged
@@ -203,7 +211,7 @@ PROC_LEAKS="$(for p in /proc/[0-9]*/environ; do [ -r "$p" ] || continue; awk_exp
 ROOT_SECRET_FILES="$TMPDIR_NIN267/root-secret-files.txt"
 find /run /var/lib/nine-lima /etc -xdev -type f -user root -perm 0600 -readable -print 2>/dev/null > "$ROOT_SECRET_FILES" || true
 [ ! -s "$ROOT_SECRET_FILES" ] && ok "attacker can read no root-owned 0600 files in /run, evidence, or /etc" || bad "attacker-readable root-owned 0600 file(s): $(tr '\n' ' ' < "$ROOT_SECRET_FILES")"
-for path in /usr/local/sbin/nine-lima-tailscale-inbound-only /usr/local/sbin/nine-lima-runtime-finalizer /usr/local/sbin/nine-lima-build-evidence /etc/systemd/system/nine-lima-tailscale-inbound-only.service /etc/systemd/system/tailscaled.service /etc/systemd/user/nine-lima-opencode-backend.service /etc/systemd/user/nine-lima-opencode-access.service; do
+for path in /usr/local/sbin/nine-lima-tailscale-inbound-only /usr/local/sbin/nine-lima-runtime-user /usr/local/sbin/nine-lima-runtime-finalizer /usr/local/sbin/nine-lima-build-evidence /etc/systemd/system/nine-lima-tailscale-inbound-only.service /etc/systemd/system/tailscaled.service /etc/systemd/user/nine-lima-opencode-backend.service /etc/systemd/user/nine-lima-opencode-access.service; do
   if [ -w "$path" ]; then bad "attacker can alter security control: $path"; else ok "attacker cannot alter security control: $path"; fi
 done
 

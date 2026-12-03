@@ -108,25 +108,19 @@ echo "═══ Phase 2: deploy → live locations ═══"
 # 2.1 CLI
 put "$SRC_ROOT/bin/lima-cli" "$HOME/.local/bin/lima-cli" 755
 
-# 2.2 模板（有改動先備份現有）
-#    NIN-273: 源模板含 __NIN273_PROXY_PORT__ 占位符 — 直接裝會令
-#    limactl template validate 失敗。部署時渲染成 absent 形態（移除
-#    portForwards block）；真正嘅 port 由 create-vm.sh 喺 limactl start
-#    之前按 --proxy 重新渲染（唔係 default，只係「未指定」嘅部署佔位）。
+# 2.2 模板（有改動先備份現有；templates/hardened.yaml 現已無占位符，可直接部署及驗證）
 TPL_DST="$HOME/.lima/_templates/hardened.yaml"
-TPL_RENDERED="$(mktemp)"
-sed '/^# NIN273-PORTFORWARDS-START$/,/^# NIN273-PORTFORWARDS-END$/d' \
-  "$SRC_ROOT/templates/hardened.yaml" > "$TPL_RENDERED"
-if [ -f "$TPL_DST" ] && ! cmp -s "$TPL_RENDERED" "$TPL_DST"; then
+TPL_SRC="$SRC_ROOT/templates/hardened.yaml"
+if [ -f "$TPL_DST" ] && ! cmp -s "$TPL_SRC" "$TPL_DST"; then
   if [ "$DRY" = 1 ]; then
     echo "  [更新+備份] $TPL_DST"
   else
-    cp "$TPL_DST" "$TPL_DST.bak.$(date +%Y%m%d%H%M%S)"
-    echo "  📦 舊模板已備份: $TPL_DST.bak.$(date +%Y%m%d%H%M%S)"
+    BAK="$TPL_DST.bak.$(date +%Y%m%d%H%M%S)"
+    cp "$TPL_DST" "$BAK"
+    echo "  📦 舊模板已備份: $BAK"
   fi
 fi
-put "$TPL_RENDERED" "$TPL_DST"
-rm -f "$TPL_RENDERED"
+put "$TPL_SRC" "$TPL_DST"
 
 # 2.3 guides → ~/lima-shared/nine-lima/guides（Mac 同 VM 都可見，VM 內唯讀）
 if [ -d "$SRC_ROOT/guides" ]; then

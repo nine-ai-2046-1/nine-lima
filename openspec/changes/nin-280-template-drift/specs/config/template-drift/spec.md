@@ -14,27 +14,28 @@ file reads alone (no VM boot) and SHALL be idempotent.
 
 #### Scenario: clean host passes with no new noise
 
-- **WHEN** the deployed template equals the repo template rendered with
-  the marker's port, and every hardened-template instance matches that
-  render
+- **WHEN** the deployed template equals the repo template byte-for-byte, and
+  every hardened-template instance matches the template's posture, mounts,
+  and `portForwards` (`guestPortRange: [1, 65535]`, `proto: any`,
+  `ignore: true` with no active forwards)
 - **THEN** the check exits `0` and prints one `clean` line per layer and
   per instance
 - **AND** instances not built from the hardened template (no
   `HARDENED Lima template` header, e.g. `default`) are reported as
   `SKIP`, not as drift
 
-#### Scenario: deployed template differs from the expected render
+#### Scenario: deployed template differs from the repo template
 
 - **WHEN** `~/.lima/_templates/hardened.yaml` differs byte-wise from
-  `render(repo templates/hardened.yaml, marker port)`
+  `templates/hardened.yaml`
 - **THEN** the check exits `1`, names the deployed file, and prints a
-  diff summary plus a re-render hint
+  diff summary plus a redeploy hint
 - **AND** re-running after the file is restored byte-exactly returns
   exit `0`
 
-#### Scenario: instance lima.yaml differs from the expected render
+#### Scenario: instance lima.yaml differs from the expected template
 
-- **WHEN** an instance's `lima.yaml` disagrees with the expected render
+- **WHEN** an instance's `lima.yaml` disagrees with the repo template
   (posture field, mounts set, or `portForwards`)
 - **THEN** the check exits `1` and reports the drift **per VM** with the
   field name, the expected value, and the actual value
@@ -43,44 +44,32 @@ file reads alone (no VM boot) and SHALL be idempotent.
 
 - **WHEN** a hardened-template instance carries an old posture (e.g.
   `wallstreet` with `hostLoopback: true`, `propagateProxyEnv` unset, an
-  extra writable `~/lima-shared/out` mount, and no `portForwards` ignore
-  while the marker is `present`)
+  extra writable `~/lima-shared/out` mount, and no `portForwards`
+  1..65535 ignore rule)
 - **THEN** the check exits `1` and classifies it as stale-template drift
-  with a **recreate** hint (`lima-cli create-vm <name> --proxy <port>`)
+  with a **recreate** hint (`lima-cli create-vm <name> [--proxy <port>]`)
 - **AND** it never suggests, performs, or performs by implication an
   in-place rewrite of that instance's `lima.yaml`
 
-### Requirement: Expected state is derived from the real writers, port only from the marker
+### Requirement: Expected state is derived from the repo template and marker sanity, never probed
 
-The expected deployed state SHALL be produced with the same rendering
-logic `create-vm.sh` uses: `present` + `port=<N>` → substitute
-`__NIN273_PROXY_PORT__` with `<N>`; `absent` → delete the
-`# NIN273-PORTFORWARDS-START` … `# NIN273-PORTFORWARDS-END` block. The
-expected instance `portForwards` SHALL follow the `create-vm.sh` /
-`start-vm.sh` patch semantics. The port MUST come only from the marker's
-`port=` line — never probed, scanned, defaulted, or auto-detected (D-005).
-
-#### Scenario: marker absent — expected state is the block-removed render
-
-- **WHEN** the marker reads `absent`
-- **THEN** the expected deployed template is the repo template with the
-  `portForwards` block deleted, and an instance that still carries a
-  `portForwards` block is reported as a stale proxy-era leftover
+The expected deployed state SHALL equal `templates/hardened.yaml` directly. Every hardened instance's `portForwards` SHALL contain `guestPortRange: [1, 65535]`, `proto: any`, `ignore: true` and no active non-ignored forwards, synchronized by `create-vm.sh` / `start-vm.sh`. Marker state MUST come only from reading `~/lima-shared/.proxy-state` — never probed or auto-detected (D-005).
 
 #### Scenario: marker missing or port invalid
 
 - **WHEN** the marker file is missing, or reads `present` with a port
   that is not an integer 1–65535
 - **THEN** the check exits `1`, reports the marker as unusable (state
-  undefined), and hints at `lima-cli create-vm <name> --proxy <port>`
+  undefined), and hints at `lima-cli create-vm <name> [--proxy <port>]`
 - **AND** no port value is guessed anywhere
 
-#### Scenario: marker present — instance portForwards must match
+#### Scenario: instance portForwards lacks full 1..65535 ignore or has active rules
 
-- **WHEN** the marker reads `present` with `port=<N>`
-- **THEN** an instance whose `portForwards` block lacks `guestPort: <N>`
-  with `ignore: true` (or has no block at all) is reported as drift with a
-  `start-vm --proxy <N>` re-patch hint
+- **WHEN** an instance's `portForwards` block lacks `guestPortRange:
+  [1, 65535]` with `proto: any` and `ignore: true`, or contains any
+  non-ignored rule
+- **THEN** it is reported as drift with a `lima-cli start-vm <name>`
+  synchronization hint
 
 #### Scenario: no probe code
 

@@ -33,7 +33,7 @@ The firewall SHALL preserve established/related replies, Lima host SSH from its 
 
 ### Requirement: Lima does not publish VM services
 
-The hardened Lima configuration SHALL use no bridged network, SHALL not contain active explicit application port forwards, and SHALL bind implicit SSH forwarding only to host loopback. The NIN-273 proxy ignore entry MAY be the only explicit port-forward declaration.
+The hardened Lima configuration SHALL use no bridged network, SHALL not contain active explicit application port forwards, and SHALL bind implicit SSH forwarding only to host loopback. Only ignored port-forward rules (specifically `guestPortRange: [1, 65535]`, `proto: any`, `ignore: true`) MAY appear in `portForwards`.
 
 #### Scenario: host listener audit
 

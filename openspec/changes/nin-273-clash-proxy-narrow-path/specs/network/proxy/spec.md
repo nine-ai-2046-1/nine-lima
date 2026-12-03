@@ -75,8 +75,10 @@ non-loopback address.
 - **AND** the host side initiates an outbound connection to
   `127.0.0.1:<port>` rather than listening on `0.0.0.0`, a LAN address, or
   the gateway address
-- **AND** Lima's `portForwards` marks `<port>` `ignore: true` so the
-  guest listener is never auto-forwarded onto the host's proxy port
+- **AND** Lima's `portForwards` suppresses auto-forwarding across
+  `guestPortRange: [1, 65535]` (`proto: any`, `ignore: true`) so the
+  guest listener is never auto-forwarded onto the host's proxy port and
+  multiple VMs do not collide on host TCP/UDP ports
 
 ### Requirement: All guest outbound uses the proxy when a port is specified
 

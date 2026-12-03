@@ -106,6 +106,18 @@ if [ "$PROXY_GIVEN" = 1 ]; then
   fi
 fi
 
+# Optional guest username override for deterministic testing of non-"lima"
+# default usernames (e.g. NINE_LIMA_GUEST_USER=magicfuture). Validated before
+# any side effect; root and invalid Linux usernames are rejected.
+GUEST_USER_OVERRIDE="${NINE_LIMA_GUEST_USER:-}"
+if [ -n "$GUEST_USER_OVERRIDE" ]; then
+  if [ "$GUEST_USER_OVERRIDE" = "root" ] \
+    || ! printf '%s' "$GUEST_USER_OVERRIDE" | grep -qE '^[a-z_][a-z0-9_-]{0,31}$'; then
+    echo "ERROR: invalid NINE_LIMA_GUEST_USER '$GUEST_USER_OVERRIDE' (expected non-root Linux username [a-z_][a-z0-9_-]{0,31})" >&2
+    exit 1
+  fi
+fi
+
 # NIN-275: OpenCode credentials are an all-or-nothing contract. Every value is
 # validated before template installation, marker writes, or VM access. Password
 # bytes arrive only on stdin and are never echoed, persisted in the proxy marker,
@@ -230,13 +242,12 @@ if [ "$VM_EXISTS" = 1 ] && [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
   echo "  Recreate the VM, or supply the key during its first create; finalized VMs cannot accept it" >&2
   exit 1
 fi
+if [ "$VM_EXISTS" = 1 ] && [ -n "$GUEST_USER_OVERRIDE" ]; then
+  echo "ERROR: NINE_LIMA_GUEST_USER is permitted only when creating a NEW VM" >&2
+  exit 1
+fi
 
-# 2) 目錄 + 安裝模板（若現有模板有改動會先備份）
-#    NIN-273: 模板含 portForwards 占位符 __NIN273_PROXY_PORT__（guest 嘅
-#    ssh -R listener port = 用戶 --proxy 嘅 port）。安裝時按 flag 渲染：
-#    present → 該 port（Lima 唔可以將 guest listener forward 到 host 同
-#    port —— host 該 port 係 Clash，會撞）；absent → 移除成個 block
-#    （冇 listener 需要保護，回復 Lima 預設 forward 行為）。
+# 2) 目錄 + 安裝模板（若現有模板有改動會先備份；templates/hardened.yaml 已無占位符）
 mkdir -p "$HOME/.lima/_templates" "$HOME/lima-shared"
 TEMPLATE_DST="$HOME/.lima/_templates/hardened.yaml"
 TEMPLATE_SRC="$REPO_ROOT/templates/hardened.yaml"
@@ -244,21 +255,12 @@ if [ ! -f "$TEMPLATE_SRC" ]; then
   echo "❌ 咪有 $TEMPLATE_SRC"
   exit 1
 fi
-RENDERED="$(mktemp)"
-if [ "$PROXY_GIVEN" = 1 ]; then
-  sed "s/__NIN273_PROXY_PORT__/${PROXY_PORT_OPT}/g" "$TEMPLATE_SRC" > "$RENDERED"
-else
-  # absent: 連占位符一齊移除 portForwards block（由占位行起，去到 ignore 行）
-  sed '/^# NIN273-PORTFORWARDS-START$/,/^# NIN273-PORTFORWARDS-END$/d' \
-    "$TEMPLATE_SRC" > "$RENDERED"
-fi
-if [ -f "$TEMPLATE_DST" ] && ! cmp -s "$RENDERED" "$TEMPLATE_DST"; then
+if [ -f "$TEMPLATE_DST" ] && ! cmp -s "$TEMPLATE_SRC" "$TEMPLATE_DST"; then
   BAK="$TEMPLATE_DST.bak.$(date +%Y%m%d%H%M%S)"
   cp "$TEMPLATE_DST" "$BAK"
   echo "ℹ️  現有模板已備份: $BAK"
 fi
-cp "$RENDERED" "$TEMPLATE_DST"
-rm -f "$RENDERED"
+cp "$TEMPLATE_SRC" "$TEMPLATE_DST"
 echo "✅ 模板已安裝: $TEMPLATE_DST (proxy=$([ "$PROXY_GIVEN" = 1 ] && echo "present:${PROXY_PORT_OPT}" || echo absent))"
 limactl template validate "$TEMPLATE_DST"
 
@@ -269,8 +271,8 @@ fi
 
 # 2.5) NIN-273: 寫 marker（唯一資訊來源 = --proxy flag，絕不探測 —
 #      Decision 2026-12-02）。必須喺 limactl start 之前，guest provisioning
-#      要讀佢決定 proxy/direct；已存在嘅 VM 同時 patch instance lima.yaml
-#      嘅 portForwards（instance 檔案喺建立時已 resolve，改模板唔會自動生效）。
+#      要讀佢決定 proxy/direct；已存在嘅 VM 同時同步 instance lima.yaml 嘅
+#      provision 同 portForwards（1..65535 proto=any ignore=true）。
 PROXY_SH="$SCRIPT_DIR/proxy.sh"
 if [ -f "$PROXY_SH" ]; then
   if [ "$PROXY_GIVEN" = 1 ]; then
@@ -284,46 +286,17 @@ else
 fi
 INSTANCE_YAML="$HOME/.lima/$VM_NAME/lima.yaml"
 if [ -f "$INSTANCE_YAML" ]; then
-  # Existing instances contain a resolved provision copy. Synchronize policy
-  # and helper changes from the rendered template before the next root boot.
+  # Existing instances contain resolved provision and portForwards copies.
+  # Synchronize both from templates/hardened.yaml before the next root boot.
   ruby -ryaml -e '
     instance_path, template_path = ARGV
     instance = YAML.load_file(instance_path)
     template = YAML.load_file(template_path)
     instance["provision"] = template["provision"]
+    instance["portForwards"] = template["portForwards"]
     File.write(instance_path, "# HARDENED Lima template (resolved instance)\n" + YAML.dump(instance))
   ' "$INSTANCE_YAML" "$TEMPLATE_DST"
-  if [ "$PROXY_GIVEN" = 1 ]; then
-    if grep -q '^portForwards:' "$INSTANCE_YAML"; then
-      # 原位替換 port 數字（保留 limactl 寫入嘅原本縮排）
-      awk -v p="$PROXY_PORT_OPT" '
-        /^portForwards:$/ { print; inf=1; next }
-        inf && /guestPort:/ { sub(/guestPort: [0-9]+/, "guestPort: " p); print; inf=0; next }
-        { print }
-      ' "$INSTANCE_YAML" > "$INSTANCE_YAML.tmp" && mv "$INSTANCE_YAML.tmp" "$INSTANCE_YAML"
-    else
-      printf '\nportForwards:\n  - guestPort: %s\n    ignore: true\n' \
-        "$PROXY_PORT_OPT" >> "$INSTANCE_YAML"
-    fi
-    echo "ℹ️  instance portForwards → guestPort: $PROXY_PORT_OPT ($INSTANCE_YAML)"
-    # Lima hostagent 讀 lima.yaml 喺 start 時 — running VM 嘅 patch 下次
-    # start 先生效（期間 hostagent 用舊 ignore，可能對 guest listener 嘅
-    # 新 port 嘗試 forward — bind 衝突只會係 log noise，tunnel 不受影響）。
-    if limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null \
-      | awk -v n="$VM_NAME" '$1==n {found=($2=="Running")} END{exit !found}'; then
-      echo "⚠️  VM 正在執行 — portForwards patch 下次 limactl start 先完全生效"
-    fi
-  else
-    if grep -q '^portForwards:' "$INSTANCE_YAML"; then
-      awk '
-        /^portForwards:$/ { inf=1; next }
-        inf && /guestPort:/ { next }
-        inf && /^[[:space:]]*ignore:/ { inf=0; next }
-        { print }
-      ' "$INSTANCE_YAML" > "$INSTANCE_YAML.tmp" && mv "$INSTANCE_YAML.tmp" "$INSTANCE_YAML"
-      echo "ℹ️  instance portForwards 已移除（marker=absent）($INSTANCE_YAML)"
-    fi
-  fi
+  limactl template validate "$INSTANCE_YAML"
 fi
 
 # 2.6) NIN-273: background ensure --wait —— 等 sshd 一出就即刻建 relay+tunnel，
@@ -375,6 +348,7 @@ else
   [ -n "$CPUS" ]   && CMD+=(--cpus "$CPUS")
   [ -n "$MEMORY" ] && CMD+=(--memory "$MEMORY_GIB")
   [ -n "$DISK" ]   && CMD+=(--disk "$DISK_GIB")
+  [ -n "$GUEST_USER_OVERRIDE" ] && CMD+=(--set ".user.name = \"$GUEST_USER_OVERRIDE\"")
   START_RC=0
   "${CMD[@]}" || START_RC=$?
   if [ "$START_RC" -ne 0 ]; then
@@ -467,6 +441,11 @@ if [ "$VM_EXISTS" = 0 ]; then
   echo "==> finalizing runtime privilege (last privileged operation)"
   new_vm_pre_finalize_sudo /usr/local/sbin/nine-lima-runtime-finalizer
   echo "==> finalizer success"
+  # Bounce Lima's pre-finalization ControlMaster so subsequent limactl shell
+  # commands open a fresh session with post-finalizer supplementary groups.
+  if [ -f "$HOME/.lima/$VM_NAME/ssh.config" ]; then
+    ssh -F "$HOME/.lima/$VM_NAME/ssh.config" -O exit "lima-$VM_NAME" >/dev/null 2>&1 || true
+  fi
   # ssh reload/finalizer can retire the pre-existing reverse SSH tunnel; the
   # runtime path is re-established host-side without guest privilege.
   bash "$PROXY_SH" ensure "$VM_NAME"

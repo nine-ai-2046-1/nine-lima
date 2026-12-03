@@ -13,7 +13,9 @@ A previously finalized VM carries the marker across stops. Every later Lima root
 
 ## Authorization removal
 
-The finalizer removes `lima` from `sudo`, `admin`, and `wheel`. It parses sudoers files and removes only direct lines whose principal is exactly `lima` and whose rule grants `NOPASSWD: ALL`; group rules and unrelated syntax remain. `visudo -c` must pass. This avoids both deleting the sudo package and blindly deleting system configuration.
+Root scripts resolve the interactive runtime user dynamically via `/usr/local/sbin/nine-lima-runtime-user` (`LIMA_CIDATA_USER` from `/mnt/lima-cidata/cidata.env`, falling back to `getent passwd` non-root UID >= 500, != 65534 with `/home/` and a valid login shell; rejecting empty or `root`). The finalizer removes `$RUNTIME_USER` from `sudo`, `admin`, and `wheel`, strips all non-root `NOPASSWD` sudoers rules, direct rules for `$RUNTIME_USER`, and non-root user rules in cloud-init/lima drop-ins while preserving `%admin`/`%sudo`/`root`/`Defaults`/`@include`, and validates syntax with `visudo -c`. Before writing `/var/lib/nine-lima/runtime-finalized`, it runs behavioral negative checks as `$RUNTIME_USER` (`runuser -u "$RUNTIME_USER" -- sudo -n true`, `sudo -n -l`, and `sudo -n id`) and fails closed if any succeeds. Both `pre-finalizer.txt` and `runtime-finalized` record `runtime_user=$RUNTIME_USER`, and `verify-vm.sh` / `compromise-guest.sh` assert it equals `id -un`.
+
+In addition, `nine-lima-proxy-converge` strips any Lima `07-etc-environment.sh` proxy lines (`http_proxy`, `https_proxy`, `no_proxy` and uppercase/ftp/all variants) outside `#NIN273-PROXY-START..END` from `/etc/environment` on every boot before converging `systemd --user` with `daemon-reload`.
 
 Root is locked with `passwd -l`. An early `/etc/ssh/sshd_config.d/00-nine-lima-root-login.conf` sets `PermitRootLogin no`, and `sshd -t`/effective `sshd -T` checks enforce it.
 
