@@ -20,7 +20,8 @@ description: Use when the user wants to create, set up, start, verify or trouble
 | `lima-cli setup` | 一次性：裝 Lima（免 Admin + SHA256 校驗）+ 部署 CLI / 模板 / guides / skills |
 | `lima-cli create-vm [name] [flags]` | 建加固 VM（建完自動跑 14 項驗證） |
 | `lima-cli start-vm [name] [--proxy PORT]` | Start an existing VM (NIN-291): wraps `limactl start` + marker → ensure → guest converge → sync-env; `--proxy` = host-proxy port (1-65535, no default, no auto-detect), omit = direct network |
-| `lima-cli verify-vm [name]` | 14 項驗證：工具鏈、出站網絡、唯讀掛載、network posture |
+| `lima-cli verify-vm [name]` | Full verification, including point-in-time APT/npm freshness, toolchain, outbound, read-only mounts and network posture |
+| `lima-cli verify-vm [name] --freshness-only` | Read-only NIN-269 freshness check: APT/holds/security candidates/timers/dry run, reboot state, and OpenCode npm `latest` |
 | `lima-cli check-drift [name]` | NIN-280: read-only three-way template drift check (repo template vs deployed `~/.lima/_templates/hardened.yaml` vs instance `lima.yaml`); no name = host-wide, a name = that VM only; exit 0 clean / 1 drift / 2 usage error; never writes, never probes a port |
 | `lima-cli create-vm --dry-run` | 預覽會建咩（唔真係建） |
 

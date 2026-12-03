@@ -52,7 +52,8 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
   lima-cli start-vm [name] [--proxy PORT]  Start an existing VM (NIN-291: wraps
                      limactl start + the nine-lima start steps — marker write →
                      ensure → guest converge → sync-env). name defaults to the folder name
-  lima-cli verify-vm [name]            Verify toolchain (including Tailscale), outbound, storage, posture and proxy path
+  lima-cli verify-vm [name] [--freshness-only]
+                                       Verify all checks, or only APT/OpenCode freshness and maintenance posture
   lima-cli check-drift [name]          NIN-280: read-only three-way template drift check
                      (repo template vs deployed ~/.lima/_templates/hardened.yaml vs
                      instance lima.yaml). No name = host-wide; a name = L1 + that VM.
@@ -103,6 +104,7 @@ proxy 子指令（scripts/proxy.sh）:
 例子:
   cd ~/projects/my-app && lima-cli create-vm        # 建 VM 名 my-app
   lima-cli verify-vm my-app                         # 驗證
+  lima-cli verify-vm my-app --freshness-only        # NIN-269: point-in-time APT/npm freshness
   lima-cli start-vm my-app --proxy 9999             # start + all outbound via host port 9999
   lima-cli start-vm my-app                          # start + direct network
   lima-cli check-drift                              # detect template drift (repo/deployed/instances)

@@ -7,8 +7,19 @@ set -uo pipefail
 
 VM="${1:-}"
 if [ -z "$VM" ]; then
-  echo "用法: $0 <vm-name>"
+  echo "用法: $0 <vm-name> [--freshness-only]"
   exit 1
+fi
+shift
+FRESHNESS_ONLY=0
+case "${1:-}" in
+  "") ;;
+  --freshness-only) FRESHNESS_ONLY=1; shift ;;
+  *) echo "ERROR: unknown option: $1" >&2; echo "用法: $0 <vm-name> [--freshness-only]" >&2; exit 2 ;;
+esac
+if [ "$#" -ne 0 ]; then
+  echo "ERROR: unexpected argument: $1" >&2
+  exit 2
 fi
 export PATH="$HOME/.local/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,11 +37,39 @@ case "$STATE" in
      echo; echo "RESULT: $PASS passed, $FAIL failed"; exit 1 ;;
 esac
 
-echo "═══ 1. Toolchain ═══"
 check_cmd() {
   local v; v="$(run "$2")"
   if [ -n "$v" ]; then ok "$1: $v"; else bad "$1 missing (cmd: $2)"; fi
 }
+
+freshness_checks() {
+  echo "═══ 1a. Freshness and vulnerability signals (NIN-269, point-in-time) ═══"
+  check_cmd unattended-upgrades-package 'dpkg-query -W -f='\''${db:Status-Abbrev} ${Version}'\'' unattended-upgrades 2>/dev/null | grep -q '^\''ii '\'' && echo "unattended-upgrades installed: $(dpkg-query -W -f='\''${Version}'\'' unattended-upgrades)"'
+  check_cmd unattended-upgrade-timers 'systemctl is-active apt-daily.timer | grep -qx active && systemctl is-enabled apt-daily.timer | grep -qx enabled && systemctl is-active apt-daily-upgrade.timer | grep -qx active && systemctl is-enabled apt-daily-upgrade.timer | grep -qx enabled && echo "apt-daily + apt-daily-upgrade active+enabled"'
+  check_cmd unattended-security-policy 'policy=/etc/apt/apt.conf.d/50unattended-upgrades; grep -qF '\''${distro_codename}-security'\'' "$policy" && grep -qF '\''Unattended-Upgrade::Automatic-Reboot "false"'\'' "$policy" && ! grep -qF '\''"${distro_id}:${distro_codename}";'\'' "$policy" && echo "security origins only; automatic reboot false"'
+  check_cmd apt-index-age 'latest="$(find /var/lib/apt/lists -type f -name "*Packages*" -printf "%T@\\n" 2>/dev/null | sort -nr | head -1)"; [ -n "$latest" ] || exit 1; now="$(date +%s)"; age="$((now-${latest%%.*}))"; [ "$age" -ge 0 ] && [ "$age" -le 172800 ] || exit 1; printf "newest package index age=%ss (limit 172800s)\\n" "$age"'
+  check_cmd apt-holds 'holds="$(apt-mark showhold 2>/dev/null)"; [ -z "$holds" ] || exit 1; echo "0 held packages"'
+  check_cmd apt-pending 'pending="$(sudo -n apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | awk '\''/^(Inst|Remv|Conf) / { n++ } END { print n+0 }'\'')"; [ "$pending" = 0 ] || exit 1; echo "0 pending APT package changes (full candidate simulation)"'
+  check_cmd apt-pending-security 'pending="$(apt list --upgradable 2>/dev/null | awk '\''/^[^L]/ && /-security([,[:space:]]|$)/ { n++ } END { print n+0 }'\'')"; [ "$pending" = 0 ] || exit 1; echo "0 pending entries from -security repositories"'
+  check_cmd unattended-dry-run 'out="$(mktemp)"; trap '\''rm -f "$out"'\'' EXIT; sudo -n unattended-upgrade --dry-run --debug >"$out" 2>&1; if grep -Eq '\''^Packages that will be upgraded:|^Packages that will be installed:'\'' "$out"; then echo "unexpected unattended action:"; grep -E '\''^Packages that will be (upgraded|installed):'\'' "$out"; exit 1; fi; echo "dry-run completed; 0 unattended package actions"'
+  check_cmd reboot-required-state 'if [ -f /var/run/reboot-required ]; then echo "reboot required (operator-controlled restart; never automatic)"; else echo "no reboot-required marker"; fi'
+  check_cmd opencode-latest 'installed="$(opencode --version | awk '\''{print $NF}'\'' | sed '\''s/^v//'\'')"; latest="$(npm view @opencode/cli version --fetch-retries=3 2>/dev/null)"; [ -n "$installed" ] && [ -n "$latest" ] && [ "$installed" = "$latest" ] || exit 1; echo "installed=$installed npm-latest=$latest"'
+  check_cmd typescript-version 'tsc --version'
+  check_cmd source-tool-commits 'nine="$(git -C /opt/nine-gh rev-parse --short HEAD)" || exit 1; linear="$(git -C /opt/linear-cli rev-parse --short HEAD)" || exit 1; [ -n "$nine" ] && [ -n "$linear" ] || exit 1; printf "nine-gh=%s linear-cli=%s\\n" "$nine" "$linear"'
+  echo "  ℹ️  Point-in-time result only: signed APT candidates + npm latest were checked now; this is not a perpetual zero-CVE claim. Non-APT software requires explicit rebuild/create-vm rerun."
+}
+
+freshness_checks
+if [ "$FRESHNESS_ONLY" -eq 1 ]; then
+  echo
+  echo "════════════════════════════════"
+  echo "RESULT: $PASS passed, $FAIL failed"
+  echo "════════════════════════════════"
+  [ "$FAIL" -eq 0 ]
+  exit $?
+fi
+
+echo "═══ 1. Toolchain ═══"
 check_cmd node     'node -v'
 check_cmd npm      'npm -v'
 check_cmd npx      'npx -v'

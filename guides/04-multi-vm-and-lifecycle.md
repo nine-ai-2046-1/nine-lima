@@ -85,6 +85,31 @@ limactl delete disposable-lab
 
 ---
 
+## Freshness and rebuild policy (NIN-269)
+
+A new build refreshes signed APT metadata and converges all installed APT
+packages after proxy convergence. `unattended-upgrades` subsequently installs
+security-pocket updates only; it never automatically reboots the VM. Check a
+running VM without changing it:
+
+```bash
+lima-cli verify-vm my-vm --freshness-only
+```
+
+The command reports package-index age, held or pending APT/security candidates,
+unattended-upgrades policy/timers and dry run, `/var/run/reboot-required`, the
+installed OpenCode version versus npm `latest`, and installed tool versions.
+`0 pending` is a point-in-time result, not a promise of zero CVEs forever.
+
+OpenCode/TypeScript global npm packages and cloned source tools are not silently
+updated in the background. To receive newer non-APT software or a template
+change, explicitly recreate/re-provision from the current branch using
+`scripts/create-vm.sh` (or `lima-cli create-vm`) with the same explicit proxy
+contract, then rerun the check. Prefer a disposable replacement and controlled
+restart over destructively upgrading an interactive live VM. If the check
+reports a required reboot, schedule that restart yourself; no unattended command
+reboots it.
+
 ## 五、 磁碟空間機制 (Thin Provisioning)
 
 雖然每個 VM 預設宣告磁碟上限為 100GiB，但底層採用**精簡配置（Thin Provisioning / Sparse File）**：

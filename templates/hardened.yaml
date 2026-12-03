@@ -99,9 +99,11 @@ portForwards:
 #    package_update_upgrade_install 排喺 scripts_per_boot（即本模板嘅
 #    provision）**之前**，首次 boot 時 proxy config 未寫，apt 會直接
 #    出站 = leak。改為喺 system provision 內、converge 寫好 proxy
-#    config 之後先 apt update/upgrade，時序完全受控。
-#    reboot-if-required 不再自動觸發（功能收窄，記錄於 D-004；
-#    unattended-upgrades 仍負責 security pocket）。
+#    config 之後先 apt update + full-upgrade，時序完全受控。
+#    NIN-269 每 boot 收斂到當下已簽名 apt candidates，亦安裝並啟用
+#    unattended-upgrades：只自動裝 security pockets，唔自動 reboot。
+#    OpenCode 等 latest-tag npm 軟件唔會無聲 day-2 自動升級；freshness
+#    policy 要求明確重建 VM（見 D-010 / lima-cli verify-vm --freshness-only）。
 upgradePackages: false
 
 # 10. 自動 Provisioning：開箱即用工具鏈
@@ -894,11 +896,13 @@ provision:
         # (integrity-pin policy from NIN-279: apt signature verification
         # satisfies it; rustup/static.rust-lang.org deliberately NOT used).
         apt-get install -y -q -o Acquire::Retries=10 \
+          -o Acquire::Queue-Mode=access -o Acquire::http::Pipeline-Depth=1 \
           nodejs npm \
           python3 python3-pip python3-venv \
           rustc cargo rustfmt rust-clippy \
           git gh curl ca-certificates unzip \
-          cron nftables tailscale tailscale-archive-keyring
+          cron nftables tailscale tailscale-archive-keyring \
+          unattended-upgrades
       }
       ok=0
       for i in 1 2 3; do
@@ -910,6 +914,56 @@ provision:
         echo "NIN-273: apt failed on the configured path (no direct fallback by design)" >&2
         exit 1
       fi
+
+      # NIN-269: converge APT to all candidates currently advertised by the
+      # configured, signed repositories. This can add or remove dependencies;
+      # package holds are rejected below rather than silently preserving stale
+      # vulnerable versions. Failure is fatal (never claim a current build).
+      apt-get dist-upgrade -y -q -o Acquire::Retries=10
+      HELD_PACKAGES="$(apt-mark showhold || true)"
+      if [ -n "$HELD_PACKAGES" ]; then
+        echo "NIN-269: package holds prevent a fresh build: $HELD_PACKAGES" >&2
+        exit 1
+      fi
+      PENDING_PACKAGES="$(apt-get -s dist-upgrade 2>/dev/null | awk '/^(Inst|Remv|Conf) / { count++ } END { print count+0 }')"
+      [ "$PENDING_PACKAGES" -eq 0 ] || {
+        echo "NIN-269: apt still has $PENDING_PACKAGES pending package change(s) after full-upgrade" >&2
+        exit 1
+      }
+
+      # Security-only ongoing maintenance. Replace the stock policy instead of
+      # appending to it because Ubuntu's stock Allowed-Origins also includes the
+      # ordinary release pocket. No pin, downgrade, automatic removal, or
+      # automatic reboot is configured. Rebuild/reprovision remains required
+      # for non-APT software (notably global npm OpenCode/TypeScript and cloned
+      # tools) and for a reboot-required image.
+      cat > /etc/apt/apt.conf.d/50unattended-upgrades <<'NIN269_UNATTENDED'
+      Unattended-Upgrade::Allowed-Origins {
+        "${distro_id}:${distro_codename}-security";
+        "${distro_id}ESMApps:${distro_codename}-apps-security";
+        "${distro_id}ESM:${distro_codename}-infra-security";
+      };
+      Unattended-Upgrade::AutoFixInterruptedDpkg "true";
+      Unattended-Upgrade::MinimalSteps "true";
+      Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
+      Unattended-Upgrade::Remove-Unused-Dependencies "false";
+      Unattended-Upgrade::Automatic-Reboot "false";
+      Unattended-Upgrade::Automatic-Reboot-WithUsers "false";
+      Unattended-Upgrade::SyslogEnable "true";
+      NIN269_UNATTENDED
+      chmod 0644 /etc/apt/apt.conf.d/50unattended-upgrades
+      cat > /etc/apt/apt.conf.d/20auto-upgrades <<'NIN269_PERIODIC'
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+      APT::Periodic::Download-Upgradeable-Packages "1";
+      APT::Periodic::AutocleanInterval "7";
+      NIN269_PERIODIC
+      chmod 0644 /etc/apt/apt.conf.d/20auto-upgrades
+      systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+      systemctl is-enabled apt-daily.timer | grep -qx enabled
+      systemctl is-enabled apt-daily-upgrade.timer | grep -qx enabled
+      unattended-upgrade --dry-run --debug >/var/log/nin269-unattended-dry-run.log 2>&1
+
       # 關鍵工具缺一不可（fail fast；獨立命令先至受 set -e 保護）
       command -v node
       command -v npm
@@ -1176,10 +1230,8 @@ provision:
       command -v linear
       linear --version
 
-      # 系統更新（取代 upgradePackages；喺 proxy config 寫好之後先跑）
-      apt-get upgrade -y -q -o Acquire::Retries=10 || true
       if [ -f /var/run/reboot-required ]; then
-        echo "NIN-273 note: reboot required after upgrade (not auto-rebooting; see D-004)" >&2
+        echo "NIN-269 note: reboot required after build-time full-upgrade; no automatic reboot (D-004/D-010)" >&2
       fi
 
   # --- Stage D: user — npm/pip（marker 決定 env；sudo 會剝走 env 要傳入）---

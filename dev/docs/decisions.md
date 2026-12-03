@@ -265,3 +265,39 @@ tunnel for testing; or claiming a real tailnet peer result from synthetic
 interfaces.
 
 **Related:** NIN-264, D-006, D-007, D-008, F-16, F-17.
+
+## D-010 — 2026-12-03 — Point-in-time VM freshness with security-only unattended APT (NIN-269)
+
+**Decision:** Hardened VMs converge to current candidates from configured
+signed APT repositories at build/re-provision time, after the NIN-273 proxy path
+is functional. The operation is `apt-get dist-upgrade`; failures, package holds,
+or residual simulated package changes prevent a ready result. The VM also
+installs `unattended-upgrades` and enables its daily timers for Ubuntu security
+and ESM security origins only. It does not configure ordinary-release
+unattended upgrades, package pins/holds, automatic removals, silent downgrades,
+or automatic reboot. A `/var/run/reboot-required` marker is reported for an
+operator-controlled restart.
+
+Non-APT build artifacts are different: global npm OpenCode/TypeScript are
+resolved latest at provision time, while cloned source tools are refreshed only
+by the explicit rebuild/re-provision path. No background `npm update` or live
+verification-side upgrade is permitted. `lima-cli verify-vm <name>
+--freshness-only` performs a read-only point-in-time check (APT index age,
+holds, simulated all/security candidates, unattended policy/timers/dry run,
+reboot state, npm latest match, and tool versions). Its result is not a promise
+that the VM has or will forever have zero CVEs: it can only report currently
+advertised package state and installed-version comparisons. Repository/network
+failures are failures, not success by omission.
+
+Operators keep an existing VM current by re-provisioning/recreating from the
+current branch, running the freshness command, and scheduling any required
+restart. This explicit path is required for npm/source changes and template
+changes that did not converge into an already-running VM. The disposable proof
+path is preferred over destructively upgrading the live interactive VM.
+
+**Alternatives rejected:** claiming “up to date” solely because an upgrade
+command ran; automatic live npm updates; automatic reboot (contradicts D-004's
+controlled lifecycle); broad unattended ordinary-repository upgrades; package
+pins/holds that can quietly retain stale software; a permanent zero-CVE claim.
+
+**Related:** NIN-269, D-004, D-003, F-09, F-03.

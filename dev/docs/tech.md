@@ -1,6 +1,6 @@
 # nine-lima — Technical Overview
 
-Last updated: 2026-12-03 (NIN-264 composes the access controls into behavioral verification: fail-closed `hostLoopback`, intended host SSH/proxy positives, synthetic public-ingress denial, and unauthenticated OpenCode rejection; NIN-265 filesystem isolation adds an explicit virtiofs allowlist, boot guard, service masks, and mount/forwarding/host-path verification; NIN-275 adds latest unpinned OpenCode, a managed systemd user service, secure create-time credentials, authenticated tailnet-only access and proxy inheritance; NIN-272 default-deny INPUT/FORWARD and no public Tailscale endpoints; authenticated external-peer proof remains a human gate; NIN-271 private/LAN blocking; NIN-270 Tailscale inbound-only output; NIN-266 signed Tailscale install/auth handoff; NIN-278 cron; NIN-276 gh/nine-gh; NIN-274 Rust/TypeScript; NIN-279 free-tts removal)
+Last updated: 2026-12-03 (NIN-269 adds build-time full APT convergence, security-only unattended upgrades, manual reboot/rebuild policy, and read-only point-in-time freshness verification; NIN-264 composes the access controls into behavioral verification: fail-closed `hostLoopback`, intended host SSH/proxy positives, synthetic public-ingress denial, and unauthenticated OpenCode rejection; NIN-265 filesystem isolation adds an explicit virtiofs allowlist, boot guard, service masks, and mount/forwarding/host-path verification; NIN-275 adds latest unpinned OpenCode, a managed systemd user service, secure create-time credentials, authenticated tailnet-only access and proxy inheritance; NIN-272 default-deny INPUT/FORWARD and no public Tailscale endpoints; authenticated external-peer proof remains a human gate; NIN-271 private/LAN blocking; NIN-270 Tailscale inbound-only output; NIN-266 signed Tailscale install/auth handoff; NIN-278 cron; NIN-276 gh/nine-gh; NIN-274 Rust/TypeScript; NIN-279 free-tts removal)
 
 ## Security audit
 
@@ -29,7 +29,7 @@ installs the toolchain, and verifies the result.
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers and configured OpenCode restart / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
-| `scripts/verify-vm.sh` | Composite verification: toolchain, intended `limactl` SSH and proxy paths, outbound net, exact NIN-265 read-only filesystem posture, NIN-270/NIN-271 direction and LAN rules, NIN-272/NIN-264 public-ingress behavior (transient wildcard listener + synthetic public-style interface), OpenCode unauthenticated/authenticated matrix and credential posture, and template drift |
+| `scripts/verify-vm.sh` | Composite verification: toolchain, point-in-time NIN-269 APT/npm freshness (`--freshness-only` for just that check), intended `limactl` SSH and proxy paths, outbound net, exact NIN-265 read-only filesystem posture, NIN-270/NIN-271 direction and LAN rules, NIN-272/NIN-264 public-ingress behavior (transient wildcard listener + synthetic public-style interface), OpenCode unauthenticated/authenticated matrix and credential posture, and template drift |
 | `scripts/check-template-drift.sh` | NIN-280: **read-only** three-way drift detection — repo `templates/hardened.yaml` rendered with the marker port vs deployed `~/.lima/_templates/hardened.yaml` vs each instance `~/.lima/<name>/lima.yaml` (`limactl list`, field level). Exit 0 = clean, 1 = drift, 2 = usage error; never writes, never probes a port (D-005), no VM boot. Exposed as `lima-cli check-drift [name]` |
 | `scripts/build-and-deploy.sh` | Deploys CLI/template/guides/skills to their usage locations |
 | `templates/hardened.yaml` | The hardened Lima template (see below) |
@@ -77,8 +77,14 @@ Current settings as of this writing:
 - SSH: random local port bound to 127.0.0.1, no agent forwarding, no X11,
   and no loading of host `~/.ssh` public keys.
 - `containerd` is disabled (user and system) and its service is masked.
-- `upgradePackages: false` — apt upgrade moved into the system provision
-  stage, AFTER proxy converge (no direct-first window).
+- `upgradePackages: false` — NIN-269's apt convergence is owned by the system
+  provision stage, AFTER proxy converge (no direct-first window). That stage
+  performs `apt-get dist-upgrade`, rejects package holds and any residual
+  candidate, installs `unattended-upgrades`, and enables daily security/ESM
+  security updates. Ordinary release pockets are not enabled for unattended
+  install. Automatic reboot is explicitly false; the verifier reports the
+  reboot-required marker for operator scheduling. No verifier command upgrades
+  a running VM.
 - Provisioning (system): converge proxy config FIRST, then install nodejs,
   npm, python3, pip, venv, **rustc, cargo, rustfmt, clippy (NIN-274 —
   signed Ubuntu repos, no rustup, no new outbound host)**, git, **gh
@@ -190,8 +196,12 @@ Confirmed by the [security audit](audit-security-risk-2026-12-01.md):
   public-exposure policy remains with NIN-272/related work. **F-12 (Medium)**:
   root-run unpinned npm install (NIN-268/275; the `pip install edge-tts`
   half was removed by NIN-279).
-- **F-09 (Low)**: patches flow but no CVE assurance (NIN-269;
-  `upgradePackages` is now `false` — apt moved post-converge, D-004).
+- **F-09 (Low)**: patches flow without residual verification — **addressed by
+  NIN-269**: build-time full candidate convergence, security-only unattended
+  APT, no automatic reboot/pin/downgrade, explicit rebuild policy for non-APT
+  tools, and `verify-vm --freshness-only` checks index age, holds, APT/unattended
+  simulations, reboot state and OpenCode npm `latest`. The result is explicitly
+  point-in-time, not a claim of permanent zero CVEs; D-010 records the limits.
 - **F-18 (Low)**: no monitoring/detection (**GAP**).
 - **NIN-273 rework findings (2026-12-02)**: **F-19 (Medium)** one global
   proxy marker couples every VM's egress policy; **F-24 (Medium)**
