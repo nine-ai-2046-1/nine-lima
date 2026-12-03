@@ -7,15 +7,16 @@ set -uo pipefail
 
 VM="${1:-}"
 if [ -z "$VM" ]; then
-  echo "用法: $0 <vm-name> [--freshness-only]"
+  echo "用法: $0 <vm-name> [--freshness-only|--pre-finalize]"
   exit 1
 fi
 shift
-FRESHNESS_ONLY=0
+FRESHNESS_ONLY=0; PRE_FINALIZE=0
 case "${1:-}" in
   "") ;;
   --freshness-only) FRESHNESS_ONLY=1; shift ;;
-  *) echo "ERROR: unknown option: $1" >&2; echo "用法: $0 <vm-name> [--freshness-only]" >&2; exit 2 ;;
+  --pre-finalize) PRE_FINALIZE=1; shift ;;
+  *) echo "ERROR: unknown option: $1" >&2; echo "用法: $0 <vm-name> [--freshness-only|--pre-finalize]" >&2; exit 2 ;;
 esac
 if [ "$#" -ne 0 ]; then
   echo "ERROR: unexpected argument: $1" >&2
@@ -42,6 +43,52 @@ check_cmd() {
   if [ -n "$v" ]; then ok "$1: $v"; else bad "$1 missing (cmd: $2)"; fi
 }
 
+evidence_dir=/var/lib/nine-lima/evidence
+if run "test -r $evidence_dir/manifest.sha256 && cd $evidence_dir && sha256sum -c manifest.sha256 >/dev/null && echo evidence-hash-valid" >/dev/null; then
+  ok "root-written evidence manifest hashes verify"
+else
+  bad "root-written evidence manifest missing, unreadable, or invalid"
+fi
+if run "test \"\$(stat -c %U:%a $evidence_dir)\" = root:555 && test \"\$(stat -c %U:%a /var/lib/nine-lima)\" = root:755 && ! find $evidence_dir -maxdepth 1 -type f -perm /022 -print -quit | grep -q . && echo root-owned-read-only" >/dev/null; then
+  ok "evidence directory/files are root-owned and read-only"
+else
+  bad "evidence ownership or write permissions are unsafe"
+fi
+if run 'os_expected="$(sed -n "s/^os_release_sha256=//p" /var/lib/nine-lima/evidence/policy.txt)"; os_actual="$(sha256sum /etc/os-release | awk "{print \$1}")"; test -n "$os_expected" && test "$os_expected" = "$os_actual" && echo os-release-current' >/dev/null; then
+  ok "evidence belongs to the current OS release"
+else
+  bad "evidence OS release hash does not match /etc/os-release"
+fi
+
+if [ "$PRE_FINALIZE" = 1 ]; then
+  if run 'test ! -e /var/lib/nine-lima/runtime-finalized && echo not-finalized' >/dev/null; then
+    ok "pre-finalize verification: finalizer not run yet"
+  else
+    bad "pre-finalize verification was attempted on a finalized VM"
+  fi
+else
+  echo "═══ 0a. Runtime privilege boundary ═══"
+  if run 'test "$(stat -c %U:%a /var/lib/nine-lima/runtime-finalized)" = root:444 && grep -qx "status=finalized" /var/lib/nine-lima/runtime-finalized && echo finalized' >/dev/null; then
+    ok "runtime finalization evidence is present (root-owned mode 0444)"
+  else
+    bad "runtime finalization missing — legacy/unfinalized VM; recreate it"
+  fi
+  if ! run 'sudo -n true' >/dev/null 2>&1; then ok "sudo -n true is denied"; else bad "sudo -n true unexpectedly succeeded"; fi
+  if ! run 'sudo -n id' >/dev/null 2>&1; then ok "sudo -n id is denied"; else bad "sudo -n id unexpectedly succeeded"; fi
+  if run 'groups | tr " " "\n" | grep -qE "^(sudo|admin|wheel)$"' >/dev/null; then
+    bad "runtime user belongs to sudo/admin/wheel"
+  else
+    ok "runtime user has no sudo/admin/wheel membership"
+  fi
+  if ! run 'sudo -n -l' >/dev/null 2>&1; then ok "sudo -n -l is denied"; else bad "sudo -n -l unexpectedly reports a grant"; fi
+  if ! run 'su -s /bin/sh root -c true </dev/null' >/dev/null 2>&1; then ok "su to locked root is denied"; else bad "su to root unexpectedly succeeded"; fi
+  if run 'grep -qx "root_password=locked" /var/lib/nine-lima/runtime-finalized && grep -qx "ssh_root_login=no" /var/lib/nine-lima/runtime-finalized && grep -qx "direct_nopasswd_grants=0" /var/lib/nine-lima/runtime-finalized && echo evidence' >/dev/null; then
+    ok "finalization evidence records locked root, SSH root disabled, and no direct NOPASSWD grant"
+  else
+    bad "finalization evidence lacks root/sudo structural closure"
+  fi
+fi
+
 freshness_checks() {
   echo "═══ 1a. Freshness and vulnerability signals (NIN-269, point-in-time) ═══"
   check_cmd unattended-upgrades-package 'dpkg-query -W -f='\''${db:Status-Abbrev} ${Version}'\'' unattended-upgrades 2>/dev/null | grep -q '^\''ii '\'' && echo "unattended-upgrades installed: $(dpkg-query -W -f='\''${Version}'\'' unattended-upgrades)"'
@@ -49,11 +96,11 @@ freshness_checks() {
   check_cmd unattended-security-policy 'policy=/etc/apt/apt.conf.d/50unattended-upgrades; grep -qF '\''${distro_codename}-security'\'' "$policy" && grep -qF '\''Unattended-Upgrade::Automatic-Reboot "false"'\'' "$policy" && ! grep -qF '\''"${distro_id}:${distro_codename}";'\'' "$policy" && echo "security origins only; automatic reboot false"'
   check_cmd apt-index-age 'latest="$(find /var/lib/apt/lists -type f -name "*Packages*" -printf "%T@\\n" 2>/dev/null | sort -nr | head -1)"; [ -n "$latest" ] || exit 1; now="$(date +%s)"; age="$((now-${latest%%.*}))"; [ "$age" -ge 0 ] && [ "$age" -le 172800 ] || exit 1; printf "newest package index age=%ss (limit 172800s)\\n" "$age"'
   check_cmd apt-holds 'holds="$(apt-mark showhold 2>/dev/null)"; [ -z "$holds" ] || exit 1; echo "0 held packages"'
-  check_cmd apt-pending 'pending="$(sudo -n apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | awk '\''/^(Inst|Remv|Conf) / { n++ } END { print n+0 }'\'')"; [ "$pending" = 0 ] || exit 1; echo "0 pending APT package changes (full candidate simulation)"'
-  check_cmd apt-pending-security 'pending="$(apt list --upgradable 2>/dev/null | awk '\''/^[^L]/ && /-security([,[:space:]]|$)/ { n++ } END { print n+0 }'\'')"; [ "$pending" = 0 ] || exit 1; echo "0 pending entries from -security repositories"'
-  check_cmd unattended-dry-run 'out="$(mktemp)"; trap '\''rm -f "$out"'\'' EXIT; sudo -n unattended-upgrade --dry-run --debug >"$out" 2>&1; if grep -Eq '\''^Packages that will be upgraded:|^Packages that will be installed:'\'' "$out"; then echo "unexpected unattended action:"; grep -E '\''^Packages that will be (upgraded|installed):'\'' "$out"; exit 1; fi; echo "dry-run completed; 0 unattended package actions"'
+  check_cmd apt-pending 'pending="$(sed -n "s/^apt_pending=//p" /var/lib/nine-lima/evidence/freshness.txt)"; [ "$pending" = 0 ] || exit 1; echo "0 pending APT package changes (root build evidence)"'
+  check_cmd apt-hold-evidence 'held="$(sed -n "s/^apt_held=//p" /var/lib/nine-lima/evidence/freshness.txt)"; [ "$held" = 0 ] || exit 1; echo "0 held packages (root build evidence)"'
+  check_cmd unattended-dry-run 'actions="$(sed -n "s/^unattended_dry_run_actions=//p" /var/lib/nine-lima/evidence/freshness.txt)"; [ "$actions" = 0 ] || exit 1; echo "unattended dry-run completed; 0 actions (root build evidence)"'
   check_cmd reboot-required-state 'if [ -f /var/run/reboot-required ]; then echo "reboot required (operator-controlled restart; never automatic)"; else echo "no reboot-required marker"; fi'
-  check_cmd opencode-latest 'installed="$(opencode --version | awk '\''{print $NF}'\'' | sed '\''s/^v//'\'')"; latest="$(npm view @opencode/cli version --fetch-retries=3 2>/dev/null)"; [ -n "$installed" ] && [ -n "$latest" ] && [ "$installed" = "$latest" ] || exit 1; echo "installed=$installed npm-latest=$latest"'
+  check_cmd opencode-latest 'installed="$(sed -n "s/^opencode_installed=//p" /var/lib/nine-lima/evidence/freshness.txt)"; latest="$(sed -n "s/^opencode_latest=//p" /var/lib/nine-lima/evidence/freshness.txt)"; current="$(opencode --version | awk '\''{print $NF}'\'' | sed '\''s/^v//'\'')"; [ -n "$installed" ] && [ "$installed" = "$latest" ] && [ "$current" = "$installed" ] || exit 1; echo "installed=$current provision-latest=$latest"'
   check_cmd typescript-version 'tsc --version'
   check_cmd source-tool-commits 'nine="$(git -C /opt/nine-gh rev-parse --short HEAD)" || exit 1; linear="$(git -C /opt/linear-cli rev-parse --short HEAD)" || exit 1; [ -n "$nine" ] && [ -n "$linear" ] || exit 1; printf "nine-gh=%s linear-cli=%s\\n" "$nine" "$linear"'
   echo "  ℹ️  Point-in-time result only: signed APT candidates + npm latest were checked now; this is not a perpetual zero-CVE claim. Non-APT software requires explicit rebuild/create-vm rerun."
@@ -112,11 +159,11 @@ check_cmd tailscale-auth-state 'out="$(tailscale status --json 2>/dev/null || tr
 # authentication. These checks are read-only; NeedsLogin remains accepted.
 check_cmd nftables 'nft --version'
 check_cmd tailscale-inbound-only-service 'systemctl is-active nine-lima-tailscale-inbound-only.service | grep -qx active && systemctl is-enabled nine-lima-tailscale-inbound-only.service | grep -qx enabled && echo "Tailscale inbound-only policy active+enabled"'
-check_cmd tailscale-inbound-only-rules 'rules="$(sudo -n nft list chain inet nine_lima_tailscale output 2>/dev/null)" || exit 1; printf "%s\n" "$rules" | grep -Eq "ip daddr 100[.]64[.]0[.]0/10 ct state established,related .* accept" && printf "%s\n" "$rules" | grep -Eq "ip daddr 100[.]64[.]0[.]0/10 .* reject" && printf "%s\n" "$rules" | grep -Eq "ip6 daddr fd7a:115c:a1e0::/48 ct state established,related .* accept" && printf "%s\n" "$rules" | grep -Eq "ip6 daddr fd7a:115c:a1e0::/48 .* reject" && echo "reply accepts + peer-output rejects present for IPv4 and IPv6"'
-check_cmd lan-output-blocking-rules 'v4="$(sudo -n nft list set inet nine_lima_tailscale nin_lan_v4 2>/dev/null)" || exit 1; v6="$(sudo -n nft list set inet nine_lima_tailscale nin_lan_v6 2>/dev/null)" || exit 1; rules="$(sudo -n nft list chain inet nine_lima_tailscale output 2>/dev/null)" || exit 1; for cidr in 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15; do printf "%s\n" "$v4" | grep -qF "$cidr" || exit 1; done; printf "%s\n" "$v6" | grep -qF "fc00::/7" && printf "%s\n" "$v6" | grep -qF "fe80::/10" && printf "%s\n" "$rules" | grep -Eq "oifname !=.*lo.*ip daddr @nin_lan_v4 ct state.*new.*untracked.*reject" && printf "%s\n" "$rules" | grep -Eq "oifname !=.*lo.*ip6 daddr @nin_lan_v6 ct state.*new.*untracked.*reject" && echo "NIN-271 private/loopback/link-local sets + NEW/untracked rejects present"'
-# NIN-272: INPUT/FORWARD policy is in the same table and closes public ingress
-# while retaining Lima gateway SSH and same-account Tailscale paths.
-check_cmd public-ingress-firewall 'input="$(sudo -n nft list chain inet nine_lima_tailscale input 2>/dev/null)" || exit 1; forward="$(sudo -n nft list chain inet nine_lima_tailscale forward 2>/dev/null)" || exit 1; printf "%s\n" "$input" | grep -qE "policy drop" && printf "%s\n" "$input" | grep -qE "iifname.*eth0.*192[.]168[.]5[.]2.*tcp dport 22.*accept" && printf "%s\n" "$input" | grep -qE "iifname.*tailscale0.*100[.]64[.]0[.]0/10.*accept" && printf "%s\n" "$input" | grep -qE "iifname.*tailscale0.*fd7a:115c:a1e0::/48.*accept" && printf "%s\n" "$forward" | grep -qE "policy drop" && echo "INPUT/FORWARD drop with Lima SSH + Tailscale peer accepts"'
+check_cmd tailscale-inbound-only-rules 'rules="/var/lib/nine-lima/evidence/firewall.txt"; grep -Eq "ip daddr 100[.]64[.]0[.]0/10 ct state established,related .* accept" "$rules" && grep -Eq "ip daddr 100[.]64[.]0[.]0/10 .* reject" "$rules" && grep -Eq "ip6 daddr fd7a:115c:a1e0::/48 ct state established,related .* accept" "$rules" && grep -Eq "ip6 daddr fd7a:115c:a1e0::/48 .* reject" "$rules" && echo "reply accepts + peer-output rejects present in hashed build evidence"'
+check_cmd lan-output-blocking-rules 'rules="/var/lib/nine-lima/evidence/firewall.txt"; for cidr in 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15; do grep -qF "$cidr" "$rules" || exit 1; done; grep -qF "fc00::/7" "$rules" && grep -qF "fe80::/10" "$rules" && grep -Eq "oifname !=.*lo.*ip daddr @nin_lan_v4 ct state.*new.*untracked.*reject" "$rules" && grep -Eq "oifname !=.*lo.*ip6 daddr @nin_lan_v6 ct state.*new.*untracked.*reject" "$rules" && echo "private/loopback/link-local rules present in hashed build evidence"'
+# NIN-272: structural state comes from root-authored hashed evidence. Runtime
+# behavior is checked separately with unprivileged network canaries.
+check_cmd public-ingress-firewall 'rules="/var/lib/nine-lima/evidence/firewall.txt"; [ "$(grep -c "policy drop" "$rules")" -ge 2 ] && grep -qE "iifname.*eth0.*192[.]168[.]5[.]2.*tcp dport 22.*accept" "$rules" && grep -qE "iifname.*tailscale0.*100[.]64[.]0[.]0/10.*accept" "$rules" && grep -qE "iifname.*tailscale0.*fd7a:115c:a1e0::/48.*accept" "$rules" && echo "INPUT/FORWARD drops + allowed ingress present in hashed build evidence"'
 check_cmd tailscale-no-public-service 'systemctl is-active nine-lima-tailscale-no-public.service | grep -qx active && systemctl is-enabled nine-lima-tailscale-no-public.service | grep -qx enabled && test -x /usr/local/sbin/nine-lima-tailscale-no-public && echo "Serve/Funnel reconciler active+enabled"'
 check_cmd tailscale-no-public-endpoints 'state="$(tailscale status --json 2>/dev/null | python3 -c '\''import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))'\'' 2>/dev/null || true)"; if [ "$state" != Running ]; then printf "%s (Serve/Funnel unavailable until authenticated)\n" "$state"; exit 0; fi; f="$(tailscale funnel status 2>&1 || true)"; s="$(tailscale serve status 2>&1 || true)"; ! printf "%s\n%s\n" "$f" "$s" | grep -qE "https://" || exit 1; echo "Running backend has no Tailscale HTTPS proxy endpoint"'
 
@@ -326,7 +373,12 @@ if [ -n "$SSH_PORT" ] && [ "$SSH_PORT" != 0 ]; then
 else
   bad "cannot determine $VM host SSH listener"
 fi
-HA_PID="$(limactl list --json | python3 -c 'import json,sys; rows=map(json.loads,sys.stdin); print(next((str(x.get("hostAgentPID", "")) for x in rows if x.get("name")==sys.argv[1]), ""))' "$VM" 2>/dev/null || true)"
+HA_PID="$(limactl list --json 2>/dev/null | python3 -c 'import json,sys; rows=map(json.loads,sys.stdin); print(next((str(x.get("hostAgentPID", "")) for x in rows if x.get("name")==sys.argv[1]), ""))' "$VM" 2>/dev/null || true)"
+# Some Lima builds hit a scanner-size limit on `list --json`; the instance
+# pidfile is local, process-scoped, and is an equivalent read-only fallback.
+if [ -z "$HA_PID" ] && [ -r "$HOME/.lima/$VM/ha.pid" ]; then
+  HA_PID="$(cat "$HOME/.lima/$VM/ha.pid" 2>/dev/null || true)"
+fi
 if [ -n "$HA_PID" ]; then
   HA_NONLOOP="$(lsof -nP -a -p "$HA_PID" -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $9 !~ /^127[.]0[.]0[.]1:/ {print $9}')"
   if [ -z "$HA_NONLOOP" ]; then
@@ -338,58 +390,14 @@ else
   bad "cannot determine $VM host-agent pid"
 fi
 
-# NIN-264: prove behavior, not only rule text. A wildcard canary is reachable
-# from guest loopback but not from a fresh synthetic public-style interface.
-# This transient test leaves no listener, address, namespace, or route behind.
-PUBLIC_INGRESS_PROBE="$(cat <<'GUEST'
-set -euo pipefail
-NS=nin264-ns
-VETH=nin264-veth
-PEER=nin264-peer
-PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("0.0.0.0", 0)); print(s.getsockname()[1]); s.close()')"
-LOG="$(mktemp /tmp/nin264-ingress.XXXXXX)"
-SERVER_PID=""
-cleanup() {
-  if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi
-  sudo -n ip netns del "$NS" 2>/dev/null || true
-  sudo -n ip link del "$VETH" 2>/dev/null || true
-  rm -f "$LOG"
-}
-trap cleanup EXIT INT TERM HUP
-sudo -n ip netns del "$NS" 2>/dev/null || true
-sudo -n ip link del "$VETH" 2>/dev/null || true
-sudo -n ip netns add "$NS"
-sudo -n ip link add "$VETH" type veth peer name "$PEER"
-sudo -n ip link set "$PEER" netns "$NS"
-sudo -n ip addr add 203.0.113.1/30 dev "$VETH"
-sudo -n ip link set "$VETH" up
-sudo -n ip netns exec "$NS" ip addr add 203.0.113.2/30 dev "$PEER"
-sudo -n ip netns exec "$NS" ip link set lo up
-sudo -n ip netns exec "$NS" ip link set "$PEER" up
-python3 -m http.server "$PORT" --bind 0.0.0.0 --directory /tmp >"$LOG" 2>&1 &
-SERVER_PID=$!
-for _ in $(seq 1 20); do
-  if env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-    curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${PORT}/" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.1
-done
-kill -0 "$SERVER_PID"
-env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-  curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:${PORT}/" >/dev/null
-PUBLIC_CODE="$(sudo -n ip netns exec "$NS" env \
-  -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-  curl --noproxy '*' -sS -o /dev/null --max-time 2 -w '%{http_code}' \
-  "http://203.0.113.1:${PORT}/" 2>/dev/null || true)"
-[ -z "$PUBLIC_CODE" ] || [ "$PUBLIC_CODE" = "000" ]
-printf 'loopback=200, synthetic-public=%s\n' "${PUBLIC_CODE:-blocked}"
-GUEST
-)"
-if INGRESS_RESULT="$(run "$PUBLIC_INGRESS_PROBE" 2>/dev/null)" && printf '%s\n' "$INGRESS_RESULT" | grep -q '^loopback=200, synthetic-public='; then
-  ok "wildcard listener accepts loopback and rejects synthetic public ingress: $INGRESS_RESULT"
+# NIN-268/NIN-264: the root-only synthetic netns proof ran during
+# provisioning and is now consumed from hashed, read-only evidence. Runtime
+# behavior remains covered by the unprivileged outbound and isolation canaries.
+if INGRESS_RESULT="$(run 'grep -q "^result=pass$" /var/lib/nine-lima/evidence/ingress.txt && tr "\n" " " < /var/lib/nine-lima/evidence/ingress.txt')" \
+  && printf '%s\n' "$INGRESS_RESULT" | grep -q 'loopback=200.*synthetic_public='; then
+  ok "build-time synthetic public-ingress denial: $INGRESS_RESULT"
 else
-  bad "wildcard listener synthetic public-ingress proof failed"
+  bad "build-time synthetic public-ingress evidence missing or failed"
 fi
 
 echo

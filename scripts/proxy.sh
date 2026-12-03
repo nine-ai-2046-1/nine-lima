@@ -452,10 +452,9 @@ cmd_stop() { # $1 = vm
 #      (observed: fresh ssh had 0 proxy vars, mux had 6 → curl inside
 #      limactl shell chased the dead proxy → verify direct-outbound failed);
 #   2. systemd --user manager: `unset-environment` returned 0 yet the values
-#      came back (a layer unset cannot reach) — restarting user@.service
-#      cleared them (proven). User services inherit this env.
+#      came back (a layer unset cannot reach). Reboot/provisioning clears it.
 # sync-env bounces the master only when it is actually stale (idempotent)
-# and restarts user@.service only when unset did not stick.
+# and fails rather than using a privileged user-manager restart fallback.
 cmd_sync_env() { # $1 = vm
   local vm="${1:?vm name required}"
   local state; state="$(marker_state)"
@@ -522,9 +521,8 @@ cmd_sync_env() { # $1 = vm
   fi
 
   # 3) systemd --user manager: set (present) / unset (absent) the proxy vars.
-  #    If unset does not stick (observed: values came back instantly), restart
-  #    user@.service — proven to clear them; safe here (no user services run
-  #    in this template; sessions survive the restart — verified).
+  #    This is entirely user-side. If stale state survives unset, fail with a
+  #    reboot/restart hint; the VM must never borrow system sudo to repair it.
   if [ "$state" = "present" ]; then
     if ! guest_ssh "$vm" "systemctl --user set-environment http_proxy=$PROXY_URL https_proxy=$PROXY_URL HTTP_PROXY=$PROXY_URL HTTPS_PROXY=$PROXY_URL no_proxy=127.0.0.1,localhost,::1 NO_PROXY=127.0.0.1,localhost,::1"; then
       echo "sync-env[$vm]: ERROR systemctl set-environment failed" >&2
@@ -538,18 +536,13 @@ cmd_sync_env() { # $1 = vm
     local leftover
     leftover="$(guest_ssh "$vm" 'systemctl --user show-environment | grep -ci "proxy=" || true')" || leftover="-1"
     if [ "$leftover" != "0" ]; then
-      echo "sync-env[$vm]: unset did not stick ($leftover vars) — restarting user@.service"
-      if ! guest_ssh "$vm" 'sudo -n systemctl restart "user@$(id -u).service"'; then
-        echo "sync-env[$vm]: ERROR user@.service restart failed" >&2
-        exit 1
+      echo "sync-env[$vm]: ERROR user manager remains stale after unset ($leftover proxy vars)" >&2
+      if [ "$state" = present ]; then
+        echo "  restart through provisioning: lima-cli start-vm $vm --proxy $PROXY_PORT" >&2
+      else
+        echo "  restart through provisioning: lima-cli start-vm $vm" >&2
       fi
-      sleep 2
-      leftover="$(guest_ssh "$vm" 'systemctl --user show-environment | grep -ci "proxy=" || true')" || leftover="-1"
-      if [ "$leftover" != "0" ]; then
-        echo "sync-env[$vm]: ERROR user manager still has $leftover proxy vars after restart" >&2
-        exit 1
-      fi
-      echo "sync-env[$vm]: user manager cleared via restart"
+      exit 1
     fi
   fi
 

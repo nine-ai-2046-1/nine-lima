@@ -1,0 +1,48 @@
+# Design: nin-268-no-runtime-root
+
+## Lifecycle and ready gate
+
+1. Lima `data` stages install root-owned build helpers and policies.
+2. The `system` stage converges proxy configuration, packages, services, OpenCode npm tooling, firewall policy, and freshness while running as root.
+3. `nine-lima-build-evidence` captures safe, non-secret public-read evidence in `/var/lib/nine-lima/evidence`, atomically copies root-owned mode-0444 files, and writes a SHA-256 manifest.
+4. On a NEW VM, create-vm performs any Tailscale key handoff and OpenCode user configuration, refreshes privileged evidence, runs pre-finalize verification, and invokes the finalizer.
+5. The finalizer is the last privileged operation. It revokes groups/grants, locks root, disables SSH root login, validates the result, and writes `/var/lib/nine-lima/runtime-finalized` as root-owned mode 0444.
+6. create-vm prints Ready only after unprivileged post-finalize verification succeeds.
+
+A previously finalized VM carries the marker across stops. Every later Lima root provision refreshes evidence and, because the marker exists, invokes the idempotent finalizer again at the end. Lima's provision context is independent from the runtime user's authorization.
+
+## Authorization removal
+
+The finalizer removes `lima` from `sudo`, `admin`, and `wheel`. It parses sudoers files and removes only direct lines whose principal is exactly `lima` and whose rule grants `NOPASSWD: ALL`; group rules and unrelated syntax remain. `visudo -c` must pass. This avoids both deleting the sudo package and blindly deleting system configuration.
+
+Root is locked with `passwd -l`. An early `/etc/ssh/sshd_config.d/00-nine-lima-root-login.conf` sets `PermitRootLogin no`, and `sshd -t`/effective `sshd -T` checks enforce it.
+
+The finalizer is mode 0700 root-owned. It is not a service, socket, setuid program, or generic command wrapper. create-vm's explicit `new_vm_pre_finalize_sudo` function is the sole host bootstrap and rejects existing or already-finalized VMs.
+
+## Evidence versus live checks
+
+Privileged evidence contains no bearer secrets or passwords:
+
+- policy state and `/etc/os-release` hash;
+- APT candidate/hold and unattended dry-run results;
+- installed/latest OpenCode versions;
+- complete nftables table output;
+- active/enabled service states and Tailscale backend state;
+- synthetic network-namespace ingress proof;
+- pre-finalizer group, sudoers, root, and SSH posture.
+
+A public manifest is hashed and files/directories are root-owned and non-writable. `verify-vm` validates the hashes and current OS release, then performs ordinary unprivileged tool/service, network, filesystem, proxy, and OpenCode behavior checks. It never asks the guest for escalation.
+
+## Runtime lifecycle
+
+`start-vm` always stops a running VM before changing the global marker or instance port configuration. `limactl start` then runs root provisioning and the finalizer, and user-side `sync-env` verifies/bounces only its own ControlMaster and systemd user manager. A stale user manager that cannot be corrected without privilege fails with a restart instruction rather than restarting `user@.service` as root.
+
+A VM lacking finalization evidence is a legacy image. Verification fails clearly; start/create do not grant a runtime privilege exception for it.
+
+## Tailscale secret boundary
+
+A Tailscale key is accepted by create-vm only when the VM name did not exist before command execution. The key remains stdin/file-only and enters the existing root-only helper under `/run`. The guest helper also refuses a finalized VM. Existing finalized VMs must be recreated or supplied the key on first create; a key is neither logged nor copied into evidence.
+
+## Trade-offs
+
+Build verification evidence is point-in-time rather than a perpetual claim. Runtime live canaries retain immediate behavior proof, while package/firewall structural facts intentionally survive only as authenticated-by-ownership evidence from the last provisioning pass. Restarting is intentionally heavier than a live converge because the security boundary forbids a general privileged runtime path.

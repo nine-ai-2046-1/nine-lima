@@ -219,6 +219,18 @@ if ! command -v limactl >/dev/null 2>&1; then
   exit 1
 fi
 
+VM_EXISTS=0
+VM_STATUS=""
+if limactl list --format '{{.Name}}' 2>/dev/null | awk -v n="$VM_NAME" '$1==n {found=1} END{exit !found}'; then
+  VM_EXISTS=1
+  VM_STATUS="$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk -v n="$VM_NAME" '$1==n {print $2; exit}')"
+fi
+if [ "$VM_EXISTS" = 1 ] && [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
+  echo "ERROR: --tailscale-auth-key-* is permitted only while creating a NEW VM before finalization" >&2
+  echo "  Recreate the VM, or supply the key during its first create; finalized VMs cannot accept it" >&2
+  exit 1
+fi
+
 # 2) 目錄 + 安裝模板（若現有模板有改動會先備份）
 #    NIN-273: 模板含 portForwards 占位符 __NIN273_PROXY_PORT__（guest 嘅
 #    ssh -R listener port = 用戶 --proxy 嘅 port）。安裝時按 flag 渲染：
@@ -250,6 +262,11 @@ rm -f "$RENDERED"
 echo "✅ 模板已安裝: $TEMPLATE_DST (proxy=$([ "$PROXY_GIVEN" = 1 ] && echo "present:${PROXY_PORT_OPT}" || echo absent))"
 limactl template validate "$TEMPLATE_DST"
 
+if [ "$VM_EXISTS" = 1 ] && [ "$VM_STATUS" = Running ]; then
+  echo "==> stopping finalized VM before marker/template reprovisioning: $VM_NAME"
+  limactl stop "$VM_NAME"
+fi
+
 # 2.5) NIN-273: 寫 marker（唯一資訊來源 = --proxy flag，絕不探測 —
 #      Decision 2026-12-02）。必須喺 limactl start 之前，guest provisioning
 #      要讀佢決定 proxy/direct；已存在嘅 VM 同時 patch instance lima.yaml
@@ -267,6 +284,15 @@ else
 fi
 INSTANCE_YAML="$HOME/.lima/$VM_NAME/lima.yaml"
 if [ -f "$INSTANCE_YAML" ]; then
+  # Existing instances contain a resolved provision copy. Synchronize policy
+  # and helper changes from the rendered template before the next root boot.
+  ruby -ryaml -e '
+    instance_path, template_path = ARGV
+    instance = YAML.load_file(instance_path)
+    template = YAML.load_file(template_path)
+    instance["provision"] = template["provision"]
+    File.write(instance_path, "# HARDENED Lima template (resolved instance)\n" + YAML.dump(instance))
+  ' "$INSTANCE_YAML" "$TEMPLATE_DST"
   if [ "$PROXY_GIVEN" = 1 ]; then
     if grep -q '^portForwards:' "$INSTANCE_YAML"; then
       # 原位替換 port 數字（保留 limactl 寫入嘅原本縮排）
@@ -307,6 +333,28 @@ bash "$PROXY_SH" ensure --wait "$VM_NAME" &
 ENSURE_PID=$!
 trap 'kill "$ENSURE_PID" 2>/dev/null || true; wait "$ENSURE_PID" 2>/dev/null || true' EXIT
 
+wait_for_provision_completion() {
+  local vm="$1" tries=240
+  # Lima's hostagent monitors cloud-init for a fixed 10 minutes. Provisioning
+  # can legitimately take longer during a full security dist-upgrade. Once
+  # limactl reports DEGRADED from that monitor, await Lima's authoritative
+  # boot-complete marker while the host proxy supervisor remains alive.
+  for ((i=1; i<=tries; i++)); do
+    if limactl shell "$vm" -- test -r /run/lima-boot-done >/dev/null 2>&1; then
+      echo "==> provisioning completed: /run/lima-boot-done present"
+      return 0
+    fi
+    if ! limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null \
+      | awk -v n="$vm" '$1==n && $2=="Running" {found=1} END{exit !found}'; then
+      echo "ERROR: VM stopped while waiting for provisioning completion" >&2
+      return 1
+    fi
+    [ "$i" -eq "$tries" ] || sleep 10
+  done
+  echo "ERROR: provisioning did not create /run/lima-boot-done within $((tries * 10))s" >&2
+  return 1
+}
+
 # 3) 建立 / 啟動 VM
 if EXISTS="$(limactl list --format '{{.Name}}' 2>/dev/null)"; then
   :
@@ -315,14 +363,24 @@ else
 fi
 if printf '%s\n' "$EXISTS" | grep -qx "$VM_NAME"; then
   echo "ℹ️  VM 已存在，只會啟動: $VM_NAME"
-  limactl start "$VM_NAME" --timeout 30m
+  START_RC=0
+  limactl start "$VM_NAME" --timeout 30m || START_RC=$?
+  if [ "$START_RC" -ne 0 ]; then
+    echo "==> Lima's 10-minute monitor timed out; awaiting actual provisioning completion"
+    wait_for_provision_completion "$VM_NAME"
+  fi
 else
   echo "==> 建立加固 VM: $VM_NAME"
   CMD=(limactl start "template:hardened" "--name=$VM_NAME" --yes --timeout 30m)
   [ -n "$CPUS" ]   && CMD+=(--cpus "$CPUS")
   [ -n "$MEMORY" ] && CMD+=(--memory "$MEMORY_GIB")
   [ -n "$DISK" ]   && CMD+=(--disk "$DISK_GIB")
-  "${CMD[@]}"
+  START_RC=0
+  "${CMD[@]}" || START_RC=$?
+  if [ "$START_RC" -ne 0 ]; then
+    echo "==> Lima's 10-minute monitor timed out; awaiting actual provisioning completion"
+    wait_for_provision_completion "$VM_NAME"
+  fi
 fi
 
 # 3.5) NIN-273: supervisor 生命週期。background ensure --wait 喺 boot 期間
@@ -344,22 +402,28 @@ trap - EXIT
 # 3.6) NIN-273: foreground ensure（幂等 re-check；雙保險）
 bash "$PROXY_SH" ensure "$VM_NAME"
 
-# 3.7) NIN-273: guest 收斂（幂等）——涵蓋「VM 已經 running、marker 變更」場景
-#      （running VM 唔會重跑 provisioning，要手動觸發 converge 先收斂到新狀態）。
-#      舊模板 VM 冇呢個工具 → 跳過並提示（drift 由 NIN-280 追蹤）。
-if limactl shell "$VM_NAME" -- test -x /usr/local/sbin/nine-lima-proxy-converge >/dev/null 2>&1; then
-  echo "==> guest proxy 收斂（幂等）"
-  limactl shell "$VM_NAME" -- sudo /usr/local/sbin/nine-lima-proxy-converge
-  # NIN-273: converge 改寫 /etc/environment 之後，兩個長命 env 載體仲留住
-  # 舊值 —— limactl ControlMaster（pam_env 喺 connect 時凍結 session env，
-  # proof run #2 實證：fresh ssh 0 個 proxy var 但 mux 有6個 → limactl shell
-  # 入面 curl 追住死 proxy）同 systemd user manager（unset 返0但值即時回歸）。
-  # 必須喺 verify（大量用 limactl shell）之前跑。
-  echo "==> proxy env 收斂（mux + user manager）"
-  bash "$PROXY_SH" sync-env "$VM_NAME"
-else
-  echo "ℹ️  舊模板 VM（冇 NIN-273 converge 工具）— 跳過 guest 收斂（recreate 先有窄路）"
+# NIN-268: proxy convergence is complete because the VM was stopped and
+# Lima's root provision stage re-ran. sync-env is a user-side assertion only.
+echo "==> proxy env assertion (ControlMaster + user manager)"
+bash "$PROXY_SH" sync-env "$VM_NAME"
+
+if [ "$VM_EXISTS" = 1 ] \
+  && ! limactl shell "$VM_NAME" -- test -r /var/lib/nine-lima/runtime-finalized >/dev/null 2>&1; then
+  echo "ERROR: existing VM has no NIN-268 finalization evidence; recreate this legacy image" >&2
+  exit 1
 fi
+
+# PRE-FINALIZE bootstrap: the only host-to-guest privilege path. It is
+# callable solely for a VM known not to exist at command start, rejects an
+# already-finalized guest, and disappears from runtime lifecycle use.
+new_vm_pre_finalize_sudo() {
+  [ "$VM_EXISTS" = 0 ] || { echo "ERROR: privileged bootstrap rejected for an existing VM" >&2; return 1; }
+  if limactl shell "$VM_NAME" -- test -e /var/lib/nine-lima/runtime-finalized >/dev/null 2>&1; then
+    echo "ERROR: privileged bootstrap rejected because this VM is finalized" >&2
+    return 1
+  fi
+  limactl shell "$VM_NAME" -- sudo -n "$@"
+}
 
 # 3.8) NIN-266: hand the auth key to the guest over stdin. The remote
 # command contains no secret; the root-only guest helper stores it briefly
@@ -369,7 +433,7 @@ fi
 if [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
   echo "==> Tailscale authentication (auth key redacted)"
   if ! printf '%s' "$TAILSCALE_AUTH_KEY" \
-    | limactl shell "$VM_NAME" -- sudo /usr/local/sbin/nine-lima-tailscale-auth; then
+    | new_vm_pre_finalize_sudo /bin/bash -lc 'exec /usr/local/sbin/nine-lima-tailscale-auth'; then
     unset TAILSCALE_AUTH_KEY
     echo "ERROR: Tailscale authentication failed; no authenticated success was claimed (key redacted)" >&2
     exit 1
@@ -383,8 +447,8 @@ fi
 if [ "$OPENCODE_GIVEN" = 1 ]; then
   echo "==> OpenCode managed service configuration (password redacted)"
   if ! printf '%s' "$OPENCODE_PASSWORD" \
-    | limactl shell "$VM_NAME" -- /usr/local/sbin/nine-lima-opencode-configure \
-        "$OPENCODE_USERNAME" "$OPENCODE_PORT"; then
+    | limactl shell "$VM_NAME" -- /bin/bash -lc \
+        "/usr/local/sbin/nine-lima-opencode-configure '$OPENCODE_USERNAME' '$OPENCODE_PORT'"; then
     unset OPENCODE_PASSWORD
     echo "ERROR: OpenCode service configuration failed (password redacted)" >&2
     exit 1
@@ -392,12 +456,25 @@ if [ "$OPENCODE_GIVEN" = 1 ]; then
   unset OPENCODE_PASSWORD
 fi
 
-# 4) 驗證
-# NIN-279 (audit F-01): this script no longer downloads any skill/tool. If a
-# download is ever added, pin its integrity (e.g. SHA256 like
-# install-lima.sh) — never fetch a mutable raw URL without a checksum.
+# 4) Verification and the one-way ready gate.
+# NIN-279: no skill/tool download is performed here; preserve checksum pinning
+# if a future build step adds one.
+if [ "$VM_EXISTS" = 0 ]; then
+  echo "==> provision complete — refreshing privileged verification evidence"
+  new_vm_pre_finalize_sudo /usr/local/sbin/nine-lima-build-evidence
+  echo "==> verification evidence complete — running pre-finalize verification"
+  "$SCRIPT_DIR/verify-vm.sh" "$VM_NAME" --pre-finalize
+  echo "==> finalizing runtime privilege (last privileged operation)"
+  new_vm_pre_finalize_sudo /usr/local/sbin/nine-lima-runtime-finalizer
+  echo "==> finalizer success"
+  # ssh reload/finalizer can retire the pre-existing reverse SSH tunnel; the
+  # runtime path is re-established host-side without guest privilege.
+  bash "$PROXY_SH" ensure "$VM_NAME"
+else
+  echo "==> existing finalized VM: root provision and finalizer already completed during start"
+fi
 "$SCRIPT_DIR/verify-vm.sh" "$VM_NAME"
 
-printf '\n🎉 開箱完成！\n'
+printf '\n🎉 VM Ready for user: %s (runtime finalized)\n' "$VM_NAME"
 printf '   進入 VM: export PATH="$HOME/.local/bin:$PATH" && limactl shell %s\n' "$VM_NAME"
 printf '   內用工具: node -v / python3 --version / pip3 -V / opencode --version\n'

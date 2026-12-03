@@ -126,9 +126,9 @@ provision:
       # Nothing else to do here.
       exit 0
 
-  # --- Stage B: data — 寫入 converge 工具到 guest（每次 boot 覆寫 = 同步）---
-  # 獨立檔案好處：create-vm 可以對 running VM 重新執行收斂（marker 變更
-  # 唔使 reboot），亦方便人工除錯。
+  # --- Stage B: data — write the converge tool to the guest (every boot) ---
+  # Proxy policy is converged only by the root provisioning path. A running VM
+  # is stopped and restarted by host lifecycle commands before marker changes.
   - mode: data
     path: /usr/local/sbin/nine-lima-proxy-converge
     owner: root:root
@@ -136,10 +136,9 @@ provision:
     content: |
       #!/bin/bash
       # nine-lima-proxy-converge — NIN-273 marker-driven guest proxy convergence
-      # Written by templates/hardened.yaml (mode: data); executed by mode: system
-      # every boot, and re-runnable at any time:
-      #   sudo /usr/local/sbin/nine-lima-proxy-converge
-      # Idempotent: converges guest to the marker's desired state.
+      # Written by templates/hardened.yaml (mode: data) and executed only by the
+      # mode: system root provision stage. Runtime callers MUST restart the VM.
+      # Idempotent: converges the guest to the marker's desired state.
       set -euo pipefail
 
       # NOTE: {{.Home}} in guest script/content context = GUEST home
@@ -390,6 +389,11 @@ provision:
       # a root-only file under /run; `file:` makes the CLI read the secret.
       set -euo pipefail
       umask 077
+
+      if [ -e /var/lib/nine-lima/runtime-finalized ]; then
+        echo "NIN-268: finalized VM refuses Tailscale key injection; recreate the VM or supply the key on its first create" >&2
+        exit 1
+      fi
 
       KEY_FILE="$(mktemp /run/nine-lima-tailscale-key.XXXXXX)"
       cleanup() {
@@ -830,7 +834,252 @@ provision:
       [Install]
       WantedBy=tailscaled.service
 
-  # --- Stage C: system — 先收斂，後 apt（單一路徑，只 retry 唔 fallback）---
+  # --- Stage B.8: build evidence and the one-way runtime finalizer -----------
+  - mode: data
+    path: /usr/local/sbin/nine-lima-build-evidence
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      # NIN-268: privileged, point-in-time evidence builder. It is root-owned
+      # and invoked only from Lima root provisioning or the NEW-VM pre-finalize
+      # bootstrap. Runtime verification consumes the public read-only output.
+      set -euo pipefail
+      umask 022
+
+      EVIDENCE=/var/lib/nine-lima/evidence
+      install -d -o root -g root -m 0755 /var/lib/nine-lima
+      install -d -o root -g root -m 0555 "$EVIDENCE"
+      TMPDIR_NIN268="$(mktemp -d)"
+      trap 'rm -rf "$TMPDIR_NIN268"' EXIT INT TERM HUP
+      OUT="$TMPDIR_NIN268"
+
+      . /etc/os-release
+      MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab)"
+      MARKER="$MOUNT_PT/.proxy-state"
+      STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
+      PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
+      OS_RELEASE_SHA256="$(sha256sum /etc/os-release | awk '{print $1}')"
+      {
+        printf 'policy=%s\n' "$STATE"
+        [ "$STATE" != present ] || printf 'proxy_port=%s\n' "$PORT"
+        printf 'os_release_sha256=%s\n' "$OS_RELEASE_SHA256"
+        printf 'os_pretty_name=%s\n' "${PRETTY_NAME:-unknown}"
+      } > "$OUT/policy.txt"
+
+      PENDING="$(apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | awk '/^(Inst|Remv|Conf) / { n++ } END { print n+0 }')"
+      HELD="$(apt-mark showhold 2>/dev/null | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')"
+      DRY_OUTPUT="$OUT/unattended-dry-run.txt"
+      unattended-upgrade --dry-run --debug > "$DRY_OUTPUT" 2>&1
+      DRY_ACTIONS="$(grep -Ec '^Packages that will be (upgraded|installed):' "$DRY_OUTPUT" || true)"
+      OPENCODE_INSTALLED="$(opencode --version | awk '{print $NF}' | sed 's/^v//')"
+      OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
+      [ "$PENDING" -eq 0 ]
+      [ "$HELD" -eq 0 ]
+      [ "$DRY_ACTIONS" -eq 0 ]
+      [ -n "$OPENCODE_INSTALLED" ] && [ "$OPENCODE_INSTALLED" = "$OPENCODE_LATEST" ]
+      {
+        printf 'apt_pending=%s\n' "$PENDING"
+        printf 'apt_held=%s\n' "$HELD"
+        printf 'unattended_dry_run_actions=%s\n' "$DRY_ACTIONS"
+        printf 'opencode_installed=%s\n' "$OPENCODE_INSTALLED"
+        printf 'opencode_latest=%s\n' "$OPENCODE_LATEST"
+        printf 'captured_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      } > "$OUT/freshness.txt"
+      chmod 0444 "$OUT/unattended-dry-run.txt"
+
+      nft list table inet nine_lima_tailscale > "$OUT/firewall.txt"
+      for expression in \
+        'ip daddr 100.64.0.0/10 ct state established,related' \
+        'ip daddr 100.64.0.0/10 counter packets' \
+        'ip6 daddr fd7a:115c:a1e0::/48 ct state established,related' \
+        'oifname != "lo" ip daddr @nin_lan_v4 ct state new,untracked' \
+        'type filter hook input priority filter; policy drop' \
+        'type filter hook forward priority filter; policy drop'; do
+        grep -qF "$expression" "$OUT/firewall.txt"
+      done
+
+      {
+        for unit in cron tailscaled nine-lima-tailscale-inbound-only.service nine-lima-tailscale-no-public.service; do
+          printf '%s active=%s enabled=%s\n' "$unit" \
+            "$(systemctl is-active "$unit")" "$(systemctl is-enabled "$unit")"
+        done
+        printf 'tailscale_backend=%s\n' "$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))' 2>/dev/null || echo unknown)"
+      } > "$OUT/services.txt"
+      grep -qE '^cron active=active enabled=enabled$' "$OUT/services.txt"
+      grep -qE '^tailscaled active=active enabled=enabled$' "$OUT/services.txt"
+
+      # The privileged synthetic-public ingress proof is build-only. Cleanup is
+      # bounded and the successful evidence is then consumed unprivileged.
+      NS="nin268-$$"
+      VETH="nin268v$$"
+      PEER="nin268p$$"
+      PORT_PROBE="$(python3 -c 'import socket; s=socket.socket(); s.bind(("0.0.0.0",0)); print(s.getsockname()[1]); s.close()')"
+      SERVER_PID=""
+      cleanup_probe() {
+        [ -z "$SERVER_PID" ] || kill "$SERVER_PID" 2>/dev/null || true
+        [ -z "$SERVER_PID" ] || wait "$SERVER_PID" 2>/dev/null || true
+        ip netns del "$NS" 2>/dev/null || true
+        ip link del "$VETH" 2>/dev/null || true
+      }
+      trap 'cleanup_probe; rm -rf "$TMPDIR_NIN268"' EXIT INT TERM HUP
+      ip netns add "$NS"
+      ip link add "$VETH" type veth peer name "$PEER"
+      ip link set "$PEER" netns "$NS"
+      ip addr add 203.0.113.1/30 dev "$VETH"
+      ip link set "$VETH" up
+      ip netns exec "$NS" ip addr add 203.0.113.2/30 dev "$PEER"
+      ip netns exec "$NS" ip link set lo up
+      ip netns exec "$NS" ip link set "$PEER" up
+      python3 -m http.server "$PORT_PROBE" --bind 0.0.0.0 --directory /tmp > /dev/null 2>&1 &
+      SERVER_PID=$!
+      for _ in $(seq 1 20); do
+        env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${PORT_PROBE}/" >/dev/null 2>&1 && break
+        sleep 0.1
+      done
+      kill -0 "$SERVER_PID"
+      env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:${PORT_PROBE}/" >/dev/null
+      PUBLIC_CODE="$(ip netns exec "$NS" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl --noproxy '*' -sS -o /dev/null --max-time 2 -w '%{http_code}' "http://203.0.113.1:${PORT_PROBE}/" 2>/dev/null || true)"
+      [ -z "$PUBLIC_CODE" ] || [ "$PUBLIC_CODE" = 000 ]
+      printf 'loopback=200\nsynthetic_public=%s\nresult=pass\n' "${PUBLIC_CODE:-blocked}" > "$OUT/ingress.txt"
+      cleanup_probe
+      SERVER_PID=""
+      trap 'rm -rf "$TMPDIR_NIN268"' EXIT INT TERM HUP
+
+      {
+        printf 'captured_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'lima_user=%s\n' "$(id lima)"
+        printf 'lima_groups=%s\n' "$(id -nG lima)"
+        printf 'direct_nopasswd_grants=%s\n' "$(awk '/^[[:space:]]*lima[[:space:]]/ && /NOPASSWD:/ { n++ } END { print n+0 }' /etc/sudoers /etc/sudoers.d/* 2>/dev/null)"
+        printf 'root_password=%s\n' "$(passwd -S root | awk '{print $2}')"
+        SSH_ROOT_LOGIN="$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null | awk 'tolower($1)=="permitrootlogin" {print tolower($2); exit}')"
+        [ -n "$SSH_ROOT_LOGIN" ]
+        printf 'ssh_root_login=%s\n' "$SSH_ROOT_LOGIN"
+        printf 'finalized_before_capture=%s\n' "$([ -e /var/lib/nine-lima/runtime-finalized ] && echo yes || echo no)"
+      } > "$OUT/pre-finalizer.txt"
+
+      rm -f "$OUT/manifest.sha256"
+      (
+        cd "$OUT"
+        sha256sum freshness.txt firewall.txt services.txt ingress.txt policy.txt pre-finalizer.txt unattended-dry-run.txt > manifest.sha256
+      )
+      chmod 0444 "$OUT"/*
+      chown -R root:root "$OUT"
+      find "$OUT" -type f -exec install -o root -g root -m 0444 {} "$EVIDENCE/" \;
+      chown -R root:root "$EVIDENCE"
+      chmod 0555 "$EVIDENCE"
+      chmod 0444 "$EVIDENCE"/*
+      echo "NIN-268: build verification evidence complete at $EVIDENCE"
+
+  - mode: data
+    path: /usr/local/sbin/nine-lima-runtime-finalizer
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      # NIN-268: LAST root stage. This is not a runtime privilege service.
+      set -euo pipefail
+      [ "$(id -u)" -eq 0 ] || { echo "NIN-268: finalizer requires root provisioning context" >&2; exit 1; }
+      EVIDENCE=/var/lib/nine-lima/evidence
+      [ -r "$EVIDENCE/manifest.sha256" ] || { echo "NIN-268: evidence missing; refusing to finalize" >&2; exit 1; }
+      (cd "$EVIDENCE" && sha256sum -c manifest.sha256 >/dev/null)
+      # Persist the finalization intent before revoking the last bootstrap
+      # grant. A failed post-revoke check can then be repaired by Lima's next
+      # root provision instead of stranding the VM in a half-finalized state.
+      REQUEST=/var/lib/nine-lima/runtime-finalization-requested
+      printf 'requested_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$REQUEST.tmp"
+      chown root:root "$REQUEST.tmp"
+      chmod 0444 "$REQUEST.tmp"
+      mv "$REQUEST.tmp" "$REQUEST"
+
+      for group in sudo admin wheel; do
+        if id -nG lima | tr ' ' '\n' | grep -qx "$group"; then
+          gpasswd -d lima "$group" >/dev/null
+        fi
+      done
+
+      # Disable only direct NOPASSWD grants whose principal is exactly lima.
+      # Group rules and unrelated sudoers syntax are preserved and validated.
+      python3 - <<'PY'
+      import glob, os, re, stat, tempfile
+      paths = ["/etc/sudoers"] + sorted(glob.glob("/etc/sudoers.d/*"))
+      pattern = re.compile(r"^\s*lima\s+.*NOPASSWD\s*:\s*ALL\s*$")
+      for path in paths:
+          if not os.path.isfile(path) or os.path.islink(path):
+              continue
+          data = open(path, encoding="utf-8", errors="strict").read()
+          kept = "".join(line for line in data.splitlines(True) if not pattern.match(line))
+          if kept == data:
+              continue
+          mode = stat.S_IMODE(os.stat(path).st_mode)
+          fd, tmp = tempfile.mkstemp(prefix=".nine-lima-sudoers.", dir=os.path.dirname(path))
+          try:
+              os.write(fd, kept.encode())
+              os.close(fd)
+              os.chmod(tmp, mode)
+              os.replace(tmp, path)
+          finally:
+              try: os.close(fd)
+              except OSError: pass
+              if os.path.exists(tmp): os.unlink(tmp)
+      PY
+      visudo -c >/dev/null
+      passwd -l root >/dev/null
+      install -d -o root -g root -m 0755 /etc/ssh/sshd_config.d
+      cat > /etc/ssh/sshd_config.d/00-nine-lima-root-login.conf <<'EOF'
+      PermitRootLogin no
+      EOF
+      chown root:root /etc/ssh/sshd_config.d/00-nine-lima-root-login.conf
+      chmod 0644 /etc/ssh/sshd_config.d/00-nine-lima-root-login.conf
+      sshd -t
+      if ! systemctl restart ssh.service >/dev/null 2>&1; then
+        systemctl restart sshd.service >/dev/null 2>&1
+      fi
+
+      if id -nG lima | tr ' ' '\n' | grep -qE '^(sudo|admin|wheel)$'; then
+        echo "NIN-268: lima still belongs to an administrative group" >&2
+        exit 1
+      fi
+      DIRECT="$(python3 -c 'import glob,os,re; p=re.compile(r"^\s*lima\s+.*NOPASSWD\s*:\s*ALL\s*$"); print(sum(sum(bool(p.match(line)) for line in open(path, encoding="utf-8", errors="strict")) for path in ["/etc/sudoers"] + sorted(glob.glob("/etc/sudoers.d/*")) if os.path.isfile(path) and not os.path.islink(path)))')"
+      [ "$DIRECT" -eq 0 ]
+      [ "$(passwd -S root | awk '{print $2}')" = L ]
+      [ "$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null | awk 'tolower($1)=="permitrootlogin" {print tolower($2); exit}')" = no ]
+
+      FINAL=/var/lib/nine-lima/runtime-finalized
+      {
+        printf 'status=finalized\n'
+        printf 'finalized_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'runtime_user=lima\n'
+        printf 'administrative_groups=none\n'
+        printf 'direct_nopasswd_grants=0\n'
+        printf 'root_password=locked\n'
+        printf 'ssh_root_login=no\n'
+        printf 'evidence_manifest_sha256=%s\n' "$(sha256sum "$EVIDENCE/manifest.sha256" | awk '{print $1}')"
+      } > "$FINAL.tmp"
+      chown root:root "$FINAL.tmp"
+      chmod 0444 "$FINAL.tmp"
+      mv "$FINAL.tmp" "$FINAL"
+      echo "NIN-268: runtime finalizer success — runtime privilege revoked"
+
+  - mode: data
+    path: /etc/systemd/system/nine-lima-runtime-finalizer.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Nine Lima last-stage runtime privilege finalizer
+      After=cloud-final.service
+      ConditionPathExists=/var/lib/nine-lima/runtime-finalization-requested
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/nine-lima-runtime-finalizer
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+  # --- Stage C: system — converge, install, verify, then finalize ------------
   - mode: system
     script: |
       #!/bin/bash
@@ -1019,6 +1268,31 @@ provision:
       fi
       loginctl enable-linger "$LIMA_USER"
       loginctl show-user "$LIMA_USER" -p Linger | grep -qx 'Linger=yes'
+      # Root provisioning also converges the lingering user-manager environment.
+      # This is build-time work: a day-2 user command never needs to restart the
+      # system user@ unit or otherwise borrow system privilege.
+      LIMA_UID="$(id -u "$LIMA_USER")"
+      case "$STATE" in
+        present)
+          RUNTIME_PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
+          RUNTIME_PROXY_URL="http://127.0.0.1:${RUNTIME_PROXY_PORT}"
+          runuser -u "$LIMA_USER" -- env XDG_RUNTIME_DIR="/run/user/$LIMA_UID" \
+            systemctl --user set-environment \
+              http_proxy="$RUNTIME_PROXY_URL" https_proxy="$RUNTIME_PROXY_URL" \
+              HTTP_PROXY="$RUNTIME_PROXY_URL" HTTPS_PROXY="$RUNTIME_PROXY_URL" \
+              no_proxy="127.0.0.1,localhost,::1" NO_PROXY="127.0.0.1,localhost,::1"
+          ;;
+        absent)
+          runuser -u "$LIMA_USER" -- env XDG_RUNTIME_DIR="/run/user/$LIMA_UID" \
+            systemctl --user unset-environment \
+              http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY
+          ;;
+      esac
+      if runuser -u "$LIMA_USER" -- env XDG_RUNTIME_DIR="/run/user/$LIMA_UID" \
+        systemctl --user is-enabled nine-lima-opencode-backend.service >/dev/null 2>&1; then
+        runuser -u "$LIMA_USER" -- env XDG_RUNTIME_DIR="/run/user/$LIMA_UID" \
+          systemctl --user restart nine-lima-opencode-backend.service nine-lima-opencode-access.service
+      fi
 
       # --- NIN-266: Tailscale installed + autostart (build time, root) ---
       # The proxy drop-in was converged before apt, so a package-started
@@ -1230,83 +1504,24 @@ provision:
       command -v linear
       linear --version
 
-      if [ -f /var/run/reboot-required ]; then
-        echo "NIN-269 note: reboot required after build-time full-upgrade; no automatic reboot (D-004/D-010)" >&2
-      fi
-
-  # --- Stage D: user — npm/pip（marker 決定 env；sudo 會剝走 env 要傳入）---
-  - mode: user
-    script: |
-      #!/bin/bash
-      set -eux -o pipefail
-
-      # NOTE: {{.Home}} in guest script/content context = GUEST home
-      # (/home/lima.guest) — NOT the host home! The shared mount lives at
-      # the host-expanded path, recorded in fstab by cloud-init's mounts
-      # module (init stage, always before this script runs).
-      MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
-      if [ -z "$MOUNT_PT" ]; then
-        echo "NIN-273: cannot locate lima-shared virtiofs mount in /etc/fstab" >&2
-        exit 1
-      fi
-      MARKER="$MOUNT_PT/.proxy-state"
-      STATE="missing"
-      PROXY_PORT=""
-      PROXY_URL=""
-      if [ -f "$MARKER" ]; then
-        STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
-        PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
-      fi
-
-      NPM_PROXY_ARGS=()
-      if [ "$STATE" = "present" ]; then
-        # NIN-273 (Decision 2026-12-02): port 嚟自 marker，冇預設值
-        if ! printf '%s' "$PROXY_PORT" | grep -qE '^[1-9][0-9]{0,4}$' \
-          || [ "$PROXY_PORT" -gt 65535 ]; then
-          echo "NIN-273 ANTI-LEAK: marker=present 但 port 唔啱：'$PROXY_PORT'" >&2
-          exit 1
-        fi
-        PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
-        export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL"
-        export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
-        export no_proxy="127.0.0.1,localhost,::1" NO_PROXY="127.0.0.1,localhost,::1"
-        NPM_PROXY_ARGS=(env http_proxy="$http_proxy" https_proxy="$https_proxy" \
-          HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY")
-      elif [ "$STATE" = "missing" ]; then
-        echo "NIN-273 ANTI-LEAK: marker file missing: $MARKER" >&2
-        exit 1
-      fi
-      # absent case：唔 export；殘留由 system provision 每次 boot 收斂移除
-
-      # opencode v2：官方 npm package @opencode/cli（不 pin 版本 = 跟 latest）
-      # 注意：舊 package 'opencode-ai' 停滯喺 v1，唔好再用
-      # NIN-274: 'typescript' joins the SAME build-time npm install so the
-      # VM ships `tsc`/`tsserver` out of the box (TypeScript support must
-      # exist at install time, not be fetched on demand later). Same host
-      # (registry.npmjs.org) as @opencode/cli — no new outbound host.
+      # NIN-268: global npm software is provisioned by root, not by a user
+      # stage that relies on runtime sudo. Proxy variables were exported from
+      # the marker by the NIN-276 block above; absent mode is direct.
       npm_ok=0
       for i in 1 2 3; do
-        if sudo "${NPM_PROXY_ARGS[@]}" npm install -g @opencode/cli typescript --fetch-retries=5; then
+        if npm install -g @opencode/cli typescript --fetch-retries=5; then
           npm_ok=1
           break
         fi
         echo "npm attempt $i failed, retrying in 10s..."
         sleep 10
       done
-      if [ "$npm_ok" -ne 1 ]; then
+      [ "$npm_ok" -eq 1 ] || {
         echo "NIN-275: latest @opencode/cli install/update failed after retries" >&2
         exit 1
-      fi
-      # NIN-279: free-tts/edge-tts install removed — new VMs do not get it.
-      # Self-verification: a missing/empty installed version is provisioning failure.
+      }
       OPENCODE_VERSION="$(opencode --version)"
-      # Query the current registry dist-tag separately; the install is deliberately
-      # unpinned, and equality proves this boot did not retain an older global build.
-      if [ "$STATE" = "present" ]; then
-        OPENCODE_LATEST="$(sudo "${NPM_PROXY_ARGS[@]}" npm view @opencode/cli version --fetch-retries=5)"
-      else
-        OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
-      fi
+      OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
       OPENCODE_NORMALIZED="$(printf '%s\n' "$OPENCODE_VERSION" | awk '{print $NF}' | sed 's/^v//')"
       if [ -z "$OPENCODE_VERSION" ] || [ -z "$OPENCODE_LATEST" ] \
         || [ "$OPENCODE_NORMALIZED" != "$OPENCODE_LATEST" ]; then
@@ -1315,3 +1530,17 @@ provision:
       fi
       printf 'OpenCode installed at latest: %s\n' "$OPENCODE_VERSION"
       tsc --version
+
+      if [ -f /var/run/reboot-required ]; then
+        echo "NIN-269 note: reboot required after build-time full-upgrade; no automatic reboot (D-004/D-010)" >&2
+      fi
+
+      # Verification evidence is refreshed before the finalizer on every root
+      # provision. The marker makes a prior finalized VM one-way: once set by
+      # the NEW-VM host bootstrap, future root starts re-finalize at the end.
+      systemctl enable nine-lima-runtime-finalizer.service
+      /usr/local/sbin/nine-lima-build-evidence
+      if [ -e /var/lib/nine-lima/runtime-finalized ] \
+        || [ -e /var/lib/nine-lima/runtime-finalization-requested ]; then
+        /usr/local/sbin/nine-lima-runtime-finalizer
+      fi
