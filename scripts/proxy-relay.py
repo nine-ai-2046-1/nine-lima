@@ -48,6 +48,13 @@ EXTRA_BLOCKED = [
         "240.0.0.0/4",     # reserved
     )
 ]
+# Clash "fake-ip" mode answers DNS with addresses in 198.18.0.0/15. Those are
+# not real destinations: the relay pipes the original CONNECT hostname to
+# Clash, which resolves and dials the real target itself. Blocking this range
+# makes every fake-ip hostname unreachable (NIN-374), so a hostname whose
+# resolutions are *all* in this range is allowed through to Clash; a literal
+# request to a 198.18.x address, or a mixed/private answer, stays blocked.
+FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 
 
 def log(msg: str) -> None:
@@ -89,6 +96,15 @@ def host_allowed(host: str) -> bool:
         addrs = {info[4][0] for info in infos}
         if not addrs:
             return False
+        # Clash fake-ip: every answer is in the fake range; Clash will resolve
+        # the real name itself. Do not allow mixed answers (could hide a real
+        # private/loopback target behind one fake-ip record).
+        try:
+            parsed_addrs = [ipaddress.ip_address(a) for a in addrs]
+        except ValueError:
+            return False
+        if all(a in FAKE_IP_NET for a in parsed_addrs):
+            return True
         return all(host_allowed(a) for a in addrs)
     return not ip_blocked(parsed)
 

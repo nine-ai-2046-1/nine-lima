@@ -149,7 +149,13 @@ SOCKET_LEAKS="$(printf '%s\n' "$SOCKETS" | awk -v uid="$(id -u)" '{for(i=1;i<=NF
 # Network probes use direct sockets so proxy environment cannot hide firewall
 # behavior. Only the explicit SSRF section below forces the configured relay.
 public_code="$(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -sS -o /dev/null --max-time 15 -w '%{http_code}' https://registry.npmjs.org/ 2>/dev/null || true)"
-[ "$public_code" = 200 ] && ok "intended public egress works directly (registry 200)" || bad "public egress failed directly (code=${public_code:-none})"
+# NIN-374: in proxy mode direct public egress MUST be blocked; only direct
+# mode expects the registry to answer 200 without the proxy env.
+if [ -f /etc/profile.d/99-nine-lima-proxy.sh ]; then
+  [ "$public_code" != 200 ] && ok "public egress blocked directly in proxy mode (code=${public_code:-000})" || bad "public egress succeeded directly despite proxy mode (registry 200)"
+else
+  [ "$public_code" = 200 ] && ok "intended public egress works directly (registry 200)" || bad "public egress failed directly (code=${public_code:-none})"
+fi
 check_blocked_tcp() {
   local label="$1" host="$2" port="$3"
   if env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 4 bash -c "exec 3<>/dev/tcp/$host/$port" >/dev/null 2>&1; then

@@ -328,6 +328,40 @@ wait_for_provision_completion() {
   return 1
 }
 
+# NIN-374: `limactl start` can return rc=0 / "READY" even when cloud-init
+# failed a provision script (observed on Ubuntu 26.10: Tailscale key fetch
+# 403). rc alone is therefore not a provisioning gate. Require actual build
+# artefacts before anything (OpenCode configure, ready gate) is allowed to
+# treat the VM as provisioned.
+assert_provisioned() {
+  local vm="$1" tries=240
+  for ((i=1; i<=tries; i++)); do
+    if limactl shell "$vm" -- /bin/bash -lc \
+      'test -d /var/lib/nine-lima/evidence \
+        && command -v node >/dev/null 2>&1 \
+        && command -v npm >/dev/null 2>&1 \
+        && command -v opencode >/dev/null 2>&1 \
+        && command -v tailscale >/dev/null 2>&1' >/dev/null 2>&1; then
+      echo "==> provisioning evidence verified in guest"
+      return 0
+    fi
+    if limactl shell "$vm" -- /bin/bash -lc 'cloud-init status 2>/dev/null' 2>/dev/null \
+      | grep -q 'status: error'; then
+      echo "ERROR: cloud-init reported a failed provision stage" >&2
+      limactl shell "$vm" -- /bin/bash -lc 'sudo tail -60 /var/log/cloud-init-output.log 2>/dev/null || tail -60 /var/log/cloud-init-output.log' >&2 || true
+      return 1
+    fi
+    if ! limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null \
+      | awk -v n="$vm" '$1==n && $2=="Running" {found=1} END{exit !found}'; then
+      echo "ERROR: VM stopped while waiting for provisioning evidence" >&2
+      return 1
+    fi
+    [ "$i" -eq "$tries" ] || sleep 10
+  done
+  echo "ERROR: provisioning evidence missing after $((tries * 10))s; refusing to continue with an unprovisioned guest" >&2
+  return 1
+}
+
 # 3) 建立 / 啟動 VM
 if EXISTS="$(limactl list --format '{{.Name}}' 2>/dev/null)"; then
   :
@@ -355,6 +389,13 @@ else
     echo "==> Lima's 10-minute monitor timed out; awaiting actual provisioning completion"
     wait_for_provision_completion "$VM_NAME"
   fi
+fi
+
+# NIN-374 gate: rc=0 does not prove provisioning succeeded. Block here
+# instead of failing later at OpenCode configure with a misleading error.
+if ! assert_provisioned "$VM_NAME"; then
+  echo "❌ VM provisioning did not complete; refusing OpenCode configuration" >&2
+  exit 1
 fi
 
 # 3.5) NIN-273: supervisor 生命週期。background ensure --wait 喺 boot 期間
