@@ -9,4 +9,4 @@
 - [x] Validate scripts and OpenSpec artifacts.
 - [x] Prove normal verification and the exact zero-failure attack matrix on a fresh VM.
 - [x] Prove enforcement survives reboot, clean the disposable VM, and restore shared state.
-- [ ] Post [SUCCESS], move NIN-267 to ReadyForReview, commit and push; do not archive.
+- [x] Post [SUCCESS], move NIN-267 to ReadyForReview, commit and push; do not archive.
