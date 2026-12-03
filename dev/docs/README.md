@@ -15,6 +15,7 @@ traceable notes here so reviewers can follow without re-reading the code.
 |---|---|
 | [tech.md](tech.md) | Technical overview: architecture, components, current state |
 | [decisions.md](decisions.md) | Decision log: what we chose, why, and what we rejected |
+| [nin267-reviewer-guide.md](nin267-reviewer-guide.md) | NIN-267 assumed-compromise command, matrix, and real-tailnet review gate |
 
 ## Conventions
 

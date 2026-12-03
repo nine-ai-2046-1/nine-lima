@@ -7,16 +7,17 @@ set -uo pipefail
 
 VM="${1:-}"
 if [ -z "$VM" ]; then
-  echo "用法: $0 <vm-name> [--freshness-only|--pre-finalize]"
+  echo "用法: $0 <vm-name> [--freshness-only|--pre-finalize|--compromise-test]"
   exit 1
 fi
 shift
-FRESHNESS_ONLY=0; PRE_FINALIZE=0
+FRESHNESS_ONLY=0; PRE_FINALIZE=0; COMPROMISE_TEST=0
 case "${1:-}" in
   "") ;;
   --freshness-only) FRESHNESS_ONLY=1; shift ;;
   --pre-finalize) PRE_FINALIZE=1; shift ;;
-  *) echo "ERROR: unknown option: $1" >&2; echo "用法: $0 <vm-name> [--freshness-only|--pre-finalize]" >&2; exit 2 ;;
+  --compromise-test) COMPROMISE_TEST=1; shift ;;
+  *) echo "ERROR: unknown option: $1" >&2; echo "用法: $0 <vm-name> [--freshness-only|--pre-finalize|--compromise-test]" >&2; exit 2 ;;
 esac
 if [ "$#" -ne 0 ]; then
   echo "ERROR: unexpected argument: $1" >&2
@@ -24,6 +25,10 @@ if [ "$#" -ne 0 ]; then
 fi
 export PATH="$HOME/.local/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ "$COMPROMISE_TEST" -eq 1 ]; then
+  exec bash "$SCRIPT_DIR/run-compromise-test.sh" "$VM"
+fi
 
 PASS=0; FAIL=0
 ok()  { echo "  ✅ PASS: $1"; PASS=$((PASS+1)); }
@@ -87,6 +92,25 @@ else
   else
     bad "finalization evidence lacks root/sudo structural closure"
   fi
+fi
+
+# NIN-267 mandatory quick gate. The complete adversarial matrix is first-class
+# via --compromise-test; normal verification retains a small live boundary gate.
+echo "═══ 0b. Assumed-compromise quick gate (NIN-267) ═══"
+if [ -r "$SCRIPT_DIR/compromise-guest.sh" ] && [ -r "$SCRIPT_DIR/run-compromise-test.sh" ]; then
+  ok "assumed-compromise attack suite is installed (run: lima-cli verify-vm $VM --compromise-test)"
+else
+  bad "assumed-compromise attack suite is missing from deployed assets"
+fi
+if run 'for p in /usr/local/sbin/nine-lima-runtime-finalizer /usr/local/sbin/nine-lima-build-evidence /etc/systemd/system/nine-lima-tailscale-inbound-only.service; do test ! -w "$p" || exit 1; done; echo controls-not-writable' >/dev/null; then
+  ok "runtime attacker cannot write finalizer, evidence builder, or firewall control"
+else
+  bad "runtime attacker can write a privileged nine-lima control"
+fi
+if run 'test ! -r /root/.ssh && test -z "${SSH_AUTH_SOCK:-}" && test -z "${DISPLAY:-}" && echo host-secrets-not-forwarded' >/dev/null; then
+  ok "root SSH material and host agent/X11 forwarding are unavailable"
+else
+  bad "host secret material or forwarding environment is exposed"
 fi
 
 freshness_checks() {
