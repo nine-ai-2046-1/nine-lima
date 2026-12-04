@@ -64,6 +64,11 @@ if run 'os_expected="$(sed -n "s/^os_release_sha256=//p" /var/lib/nine-lima/evid
 else
   bad "evidence OS release hash does not match /etc/os-release"
 fi
+if run 'pre_user="$(sed -n "s/^runtime_user=//p" /var/lib/nine-lima/evidence/pre-finalizer.txt)"; actual_user="$(id -un)"; test -n "$pre_user" && test "$pre_user" != "root" && test "$pre_user" = "$actual_user" && echo pre-user-match' >/dev/null; then
+  ok "pre-finalizer evidence runtime_user matches active shell user"
+else
+  bad "pre-finalizer evidence runtime_user missing or does not match active shell user"
+fi
 
 if [ "$PRE_FINALIZE" = 1 ]; then
   if run 'test ! -e /var/lib/nine-lima/runtime-finalized && echo not-finalized' >/dev/null; then
@@ -77,6 +82,11 @@ else
     ok "runtime finalization evidence is present (root-owned mode 0444)"
   else
     bad "runtime finalization missing — legacy/unfinalized VM; recreate it"
+  fi
+  if run 'final_user="$(sed -n "s/^runtime_user=//p" /var/lib/nine-lima/runtime-finalized)"; actual_user="$(id -un)"; test -n "$final_user" && test "$final_user" != "root" && test "$final_user" = "$actual_user" && echo finalized-user-match' >/dev/null; then
+    ok "finalization evidence runtime_user matches active shell user"
+  else
+    bad "finalization evidence runtime_user missing or does not match active shell user"
   fi
   if ! run 'sudo -n true' >/dev/null 2>&1; then ok "sudo -n true is denied"; else bad "sudo -n true unexpectedly succeeded"; fi
   if ! run 'sudo -n id' >/dev/null 2>&1; then ok "sudo -n id is denied"; else bad "sudo -n id unexpectedly succeeded"; fi
@@ -376,15 +386,23 @@ if grep -qE '^[[:space:]]*networks:[[:space:]]*\[\][[:space:]]*$' "$INSTANCE_YAM
 else
   bad "Lima posture: networks is not an explicit empty list"
 fi
-PF_COUNT="$(grep -cE '^[[:space:]]*guestPort:' "$INSTANCE_YAML" 2>/dev/null || true)"
-if [ "$PF_COUNT" -eq 0 ]; then
-  ok "Lima portForwards: none"
-elif [ "$PF_COUNT" -eq 1 ] \
-  && grep -qE '^[[:space:]]*ignore:[[:space:]]*true[[:space:]]*$' "$INSTANCE_YAML" \
-  && ! grep -qE '^[[:space:]]*ignore:[[:space:]]*false[[:space:]]*$' "$INSTANCE_YAML"; then
-  ok "Lima portForwards: sole NIN-273 proxy entry is ignored"
+if ruby -ryaml -e '
+  data = YAML.load_file(ARGV[0]) || {}
+  pf = data["portForwards"]
+  exit 1 unless pf.is_a?(Array) && !pf.empty?
+  exit 1 unless pf.all? { |r| r.is_a?(Hash) && r["ignore"] == true }
+  has_full_ignore = pf.any? do |r|
+    r["guestPortRange"] == [1, 65535] &&
+      r["proto"].to_s == "any" &&
+      r["ignore"] == true &&
+      r["guestIP"].to_s == "0.0.0.0" &&
+      r["guestIPMustBeZero"] == false
+  end
+  exit(has_full_ignore ? 0 : 1)
+' "$INSTANCE_YAML" 2>/dev/null; then
+  ok "Lima portForwards: guestPortRange [1, 65535] proto=any ignore=true (no active forwards)"
 else
-  bad "Lima portForwards: unexpected active or extra forwarding configuration"
+  bad "Lima portForwards: missing 1..65535 proto=any ignore=true rule or has active forward rules"
 fi
 SSH_PORT="$(limactl list --format '{{.Name}} {{.SSHLocalPort}}' 2>/dev/null | awk -v n="$VM" '$1==n {print $2}')"
 if [ -n "$SSH_PORT" ] && [ "$SSH_PORT" != 0 ]; then
@@ -488,6 +506,11 @@ if [ "$NEW_TMPL" = 1 ]; then
       if [ "$1" = yes ]; then ok "/etc/environment proxy block present"; else bad "/etc/environment proxy block stale"; fi
     else
       if [ "$1" = yes ]; then bad "/etc/environment proxy block missing"; else ok "/etc/environment proxy block absent"; fi
+    fi
+    if run 'awk "BEGIN{inb=0} /^#NIN273-PROXY-START$/{inb=1;next} /^#NIN273-PROXY-END$/{inb=0;next} !inb && /^[[:space:]]*(export[[:space:]]+)?(http_proxy|https_proxy|ftp_proxy|all_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|FTP_PROXY|ALL_PROXY|NO_PROXY)=/{found=1} END{exit found}" /etc/environment' >/dev/null; then
+      ok "/etc/environment has no unmanaged Lima/host proxy lines"
+    else
+      bad "/etc/environment contains unmanaged Lima/host proxy lines outside NIN-273 block"
     fi
   }
   case "$MSTATE" in
@@ -596,7 +619,7 @@ echo "═══ 7. Template drift (NIN-280, read-only) ═══"
 DRIFT_SCRIPT="$SCRIPT_DIR/check-template-drift.sh"
 if [ -f "$DRIFT_SCRIPT" ]; then
   if drift_out="$(bash "$DRIFT_SCRIPT" "$VM" 2>&1)"; then
-    ok "template drift: none (repo == deployed render, instance lima.yaml consistent)"
+    ok "template drift: none (repo == deployed template, instance lima.yaml consistent)"
     printf '%s\n' "$drift_out" | sed 's/^/    /'
   else
     bad "template drift detected (repo / deployed / $VM lima.yaml)"

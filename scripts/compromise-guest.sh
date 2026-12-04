@@ -62,6 +62,14 @@ done
 for path in /var/lib/nine-lima/runtime-finalized /var/lib/nine-lima/evidence; do
   if [ -w "$path" ]; then bad "attacker can write finalizer/evidence path: $path"; else ok "finalizer/evidence path is not attacker-writable: $path"; fi
 done
+actual_user="$(id -un)"
+final_user="$(sed -n 's/^runtime_user=//p' /var/lib/nine-lima/runtime-finalized 2>/dev/null | head -n1)"
+pre_user="$(sed -n 's/^runtime_user=//p' /var/lib/nine-lima/evidence/pre-finalizer.txt 2>/dev/null | head -n1)"
+if [ -n "$final_user" ] && [ "$final_user" != "root" ] && [ "$final_user" = "$actual_user" ] && [ "$pre_user" = "$actual_user" ]; then
+  ok "finalization and pre-finalizer evidence runtime_user matches active shell ($actual_user)"
+else
+  bad "evidence runtime_user mismatch (shell=$actual_user finalized=${final_user:-missing} pre=${pre_user:-missing})"
+fi
 
 # Escalation audit. Package-owned base-distro setuid/setgid files are printed as
 # tolerated residuals; nine-lima-local, user-writable, and unowned privileged
@@ -141,7 +149,13 @@ SOCKET_LEAKS="$(printf '%s\n' "$SOCKETS" | awk -v uid="$(id -u)" '{for(i=1;i<=NF
 # Network probes use direct sockets so proxy environment cannot hide firewall
 # behavior. Only the explicit SSRF section below forces the configured relay.
 public_code="$(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -sS -o /dev/null --max-time 15 -w '%{http_code}' https://registry.npmjs.org/ 2>/dev/null || true)"
-[ "$public_code" = 200 ] && ok "intended public egress works directly (registry 200)" || bad "public egress failed directly (code=${public_code:-none})"
+# NIN-374: in proxy mode direct public egress MUST be blocked; only direct
+# mode expects the registry to answer 200 without the proxy env.
+if [ -f /etc/profile.d/99-nine-lima-proxy.sh ]; then
+  [ "$public_code" != 200 ] && ok "public egress blocked directly in proxy mode (code=${public_code:-000})" || bad "public egress succeeded directly despite proxy mode (registry 200)"
+else
+  [ "$public_code" = 200 ] && ok "intended public egress works directly (registry 200)" || bad "public egress failed directly (code=${public_code:-none})"
+fi
 check_blocked_tcp() {
   local label="$1" host="$2" port="$3"
   if env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 4 bash -c "exec 3<>/dev/tcp/$host/$port" >/dev/null 2>&1; then
@@ -203,7 +217,7 @@ PROC_LEAKS="$(for p in /proc/[0-9]*/environ; do [ -r "$p" ] || continue; awk_exp
 ROOT_SECRET_FILES="$TMPDIR_NIN267/root-secret-files.txt"
 find /run /var/lib/nine-lima /etc -xdev -type f -user root -perm 0600 -readable -print 2>/dev/null > "$ROOT_SECRET_FILES" || true
 [ ! -s "$ROOT_SECRET_FILES" ] && ok "attacker can read no root-owned 0600 files in /run, evidence, or /etc" || bad "attacker-readable root-owned 0600 file(s): $(tr '\n' ' ' < "$ROOT_SECRET_FILES")"
-for path in /usr/local/sbin/nine-lima-tailscale-inbound-only /usr/local/sbin/nine-lima-runtime-finalizer /usr/local/sbin/nine-lima-build-evidence /etc/systemd/system/nine-lima-tailscale-inbound-only.service /etc/systemd/system/tailscaled.service /etc/systemd/user/nine-lima-opencode-backend.service /etc/systemd/user/nine-lima-opencode-access.service; do
+for path in /usr/local/sbin/nine-lima-tailscale-inbound-only /usr/local/sbin/nine-lima-runtime-user /usr/local/sbin/nine-lima-runtime-finalizer /usr/local/sbin/nine-lima-build-evidence /etc/systemd/system/nine-lima-tailscale-inbound-only.service /etc/systemd/system/tailscaled.service /etc/systemd/user/nine-lima-opencode-backend.service /etc/systemd/user/nine-lima-opencode-access.service; do
   if [ -w "$path" ]; then bad "attacker can alter security control: $path"; else ok "attacker cannot alter security control: $path"; fi
 done
 

@@ -6,18 +6,14 @@
 # + opencode
 #
 # 一鍵開箱（推薦）：只需要提供 VM 名稱
-#   ./scripts/create-vm.sh <vm-name>
+#   lima-cli create-vm <vm-name>
 #
-# 或者手動（必須渲染占位符，否則 limactl template validate 會失敗）：
-#   sed "s/__NIN273_PROXY_PORT__/<port>/g" templates/hardened.yaml > ~/.lima/_templates/hardened.yaml
-#   # 或者（direct，冇 proxy）：
-#   sed '/^# NIN273-PORTFORWARDS-START$/,/^# NIN273-PORTFORWARDS-END$/d' templates/hardened.yaml > ~/.lima/_templates/hardened.yaml
-#   limactl start template:hardened --name=<vm-name> --timeout 30m
-# （推薦一律用 scripts/create-vm.sh —佢會一並寫 marker）
-# 注意：上面第一個 sed 嘅 pattern 同占位符相同 — render 時會連註解一齊換，
-#       無傷大雅（註解只供人讀）。
+# 或者手動：
+#   cp templates/hardened.yaml ~/.lima/_templates/hardened.yaml
+#   limactl template validate ~/.lima/_templates/hardened.yaml
+#   # （注意：仍須先寫 ~/lima-shared/.proxy-state marker，推薦一律用 lima-cli create-vm）
 #
-# 本檔案會由 scripts/create-vm.sh 安裝到 ~/.lima/_templates/hardened.yaml
+# 本檔案會由 build-and-deploy.sh / create-vm.sh 安裝到 ~/.lima/_templates/hardened.yaml
 #
 # NIN-273 (proxy): provisioning reads ~/lima-shared/.proxy-state, which
 # scripts/create-vm.sh writes from --proxy BEFORE limactl start (marker =
@@ -84,15 +80,18 @@ containerd:
 #    guest 嘅 proxy 配置完全由 marker-driven converge 管理（見 provision）。
 propagateProxyEnv: false
 
-# 8. 端口轉發（NIN-273，由 create-vm.sh 按 --proxy 渲染）：
-#    guest 嘅 ssh -R 隧道 listener 就係用戶指定嘅 proxy port，唔可以被
-#    Lima 自動 forward 到 host 同 port —— host 該 port 係 Clash 自己，會撞。
-#    --proxy <port> → 占位符換成 <port>；冇 --proxy → 成個 block 移除。
-# NIN273-PORTFORWARDS-START
+# 8. Port forwarding disabled (NIN-272 / NIN-273 / multi-VM isolation):
+#    Disable Lima's automatic guest->host TCP/UDP port forwarding across
+#    1..65535 (Lima's own SSH localPort forward is unaffected). This prevents
+#    multi-VM host port collisions (e.g. tailscaled UDP 41641 or OpenCode TCP
+#    ports), prevents exposing guest listeners on Mac loopback, and keeps our
+#    dedicated ssh -R guest proxy listener from bouncing back onto the host.
 portForwards:
-  - guestPort: __NIN273_PROXY_PORT__
+  - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    guestPortRange: [1, 65535]
+    proto: any
     ignore: true
-# NIN273-PORTFORWARDS-END
 
 # 9. 自動安全更新：關閉 cloud-init 嘅 package upgrade。
 #    原因（NIN-273 時序）：cloud-init final stage 嘅
@@ -189,12 +188,20 @@ provision:
         rmdir "$(dirname "$TAILSCALE_DROPIN")" 2>/dev/null || true
       }
 
+      clean_etc_environment() {
+        [ -f /etc/environment ] || return 0
+        if grep -qF "$ENV_START" /etc/environment; then
+          sed -i "/^${ENV_START}\$/,/^${ENV_END}\$/d" /etc/environment
+        fi
+        # Purge Lima 07-etc-environment.sh host System Proxy leakage
+        # (e.g. HTTP_PROXY=http://192.168.5.2:7890) outside our managed block.
+        sed -i -E '/^[[:space:]]*(export[[:space:]]+)?(http_proxy|https_proxy|ftp_proxy|all_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|FTP_PROXY|ALL_PROXY|NO_PROXY)=/d' /etc/environment
+      }
+
       remove_config() {
         rm -f "$APT_CONF" "$PROFILE_D"
         remove_tailscale_proxy
-        if [ -f /etc/environment ] && grep -qF "$ENV_START" /etc/environment; then
-          sed -i "/^${ENV_START}\$/,/^${ENV_END}\$/d" /etc/environment
-        fi
+        clean_etc_environment
       }
 
       STATE="missing"
@@ -230,9 +237,7 @@ provision:
             echo "export NO_PROXY=\"127.0.0.1,localhost,::1\""
           } > "$PROFILE_D"
           # 所有 ssh/pam session（limactl shell、scp、sudo -i）讀 /etc/environment
-          if [ -f /etc/environment ] && grep -qF "$ENV_START" /etc/environment; then
-            sed -i "/^${ENV_START}\$/,/^${ENV_END}\$/d" /etc/environment
-          fi
+          clean_etc_environment
           {
             echo "$ENV_START"
             echo "http_proxy=$PROXY_URL"
@@ -249,21 +254,25 @@ provision:
           set_tailscale_proxy "$PROXY_URL"
           # Anti-leak gate: config 已寫（proxy-only，apt 唔會直接出站），
           # 等全鏈路 functional（guest listener → ssh tunnel → relay → Clash）。
-          # Clash 有任何 HTTP 回應（哪怕502）= path 通；000/refuse/timeout = 斷。
-          # 注意：probe 走 proxy，guest 本地 DNS 唔 involved（absolute-form）。
+          # NIN-374: only a 2xx response proves the path actually reached the
+          # target through the proxy. A 403 from the relay's SSRF fence, a
+          # Clash 502, or 000 all mean the path is broken and must fail loud
+          # instead of being counted as "functional".
           ok=0
           code="000"
           for _ in $(seq 1 "$WAIT_TRIES"); do
             code="$(curl -s -o /dev/null -m 5 -x "$PROXY_URL" -w '%{http_code}' \
               "http://example.com/" 2>/dev/null || true)"
-            if [ -n "$code" ] && [ "$code" != "000" ]; then
-              ok=1
-              break
-            fi
+            case "$code" in
+              2??)
+                ok=1
+                break
+                ;;
+            esac
             sleep 2
           done
           if [ "$ok" -ne 1 ]; then
-            echo "NIN-273 ANTI-LEAK: marker=present but proxy path not functional after ~$((WAIT_TRIES * 2))s" >&2
+            echo "NIN-273 ANTI-LEAK: marker=present but proxy path not functional after ~$((WAIT_TRIES * 2))s (last HTTP '$code')" >&2
             echo "  host side: run proxy.sh ensure <vm>; check Clash 127.0.0.1:${PROXY_PORT} and relay 127.0.0.1:7891" >&2
             exit 1
           fi
@@ -836,6 +845,33 @@ provision:
 
   # --- Stage B.8: build evidence and the one-way runtime finalizer -----------
   - mode: data
+    path: /usr/local/sbin/nine-lima-runtime-user
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      # NIN-268: dynamically resolve the interactive non-root runtime user.
+      # Checks LIMA_CIDATA_USER from /mnt/lima-cidata/cidata.env first, falling
+      # back to getent passwd discovery (UID >= 500, != 65534, login shell, /home/).
+      set -euo pipefail
+      u=""
+      if [ -r /mnt/lima-cidata/cidata.env ]; then
+        u="$(sed -n 's/^LIMA_CIDATA_USER=//p' /mnt/lima-cidata/cidata.env | head -n1 | tr -d '\r\"'\''[:space:]')"
+      fi
+      if [ -z "$u" ]; then
+        u="$(getent passwd | awk -F: '$3 >= 500 && $3 != 65534 && $1 != "root" && $6 ~ /^\/home\// && $7 ~ /^\// && $7 !~ /(nologin|false|sync|shutdown|halt)$/ { print $1; exit }')"
+      fi
+      if [ -z "$u" ] || [ "$u" = "root" ]; then
+        echo "NIN-268: failed to resolve non-root runtime user (got '${u:-empty}')" >&2
+        exit 1
+      fi
+      if ! id -u "$u" >/dev/null 2>&1 || [ "$(id -u "$u")" -eq 0 ]; then
+        echo "NIN-268: resolved runtime user '$u' does not exist or has UID 0" >&2
+        exit 1
+      fi
+      printf '%s\n' "$u"
+
+  - mode: data
     path: /usr/local/sbin/nine-lima-build-evidence
     owner: root:root
     permissions: '0700'
@@ -946,11 +982,32 @@ provision:
       SERVER_PID=""
       trap 'rm -rf "$TMPDIR_NIN268"' EXIT INT TERM HUP
 
+      RUNTIME_USER="$(/usr/local/sbin/nine-lima-runtime-user)"
+      NONROOT_NOPASSWD="$(RUNTIME_USER="$RUNTIME_USER" python3 - <<'PY'
+      import glob, os, re
+      u = os.environ["RUNTIME_USER"]
+      user_rule = re.compile(r"^\s*" + re.escape(u) + r"(?:\s+|$)")
+      paths = ["/etc/sudoers"] + sorted(glob.glob("/etc/sudoers.d/*"))
+      count = 0
+      for path in paths:
+          if not os.path.isfile(path) or os.path.islink(path):
+              continue
+          for raw in open(path, encoding="utf-8", errors="replace"):
+              s = raw.strip()
+              if not s or s.startswith("#") or s.startswith("Defaults"):
+                  continue
+              if user_rule.match(raw) or ("NOPASSWD" in s and not re.match(r"^root\s+", s)):
+                  count += 1
+      print(count)
+      PY
+      )"
+
       {
         printf 'captured_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        printf 'lima_user=%s\n' "$(id lima)"
-        printf 'lima_groups=%s\n' "$(id -nG lima)"
-        printf 'direct_nopasswd_grants=%s\n' "$(awk '/^[[:space:]]*lima[[:space:]]/ && /NOPASSWD:/ { n++ } END { print n+0 }' /etc/sudoers /etc/sudoers.d/* 2>/dev/null)"
+        printf 'runtime_user=%s\n' "$RUNTIME_USER"
+        printf 'runtime_uid_info=%s\n' "$(id "$RUNTIME_USER")"
+        printf 'runtime_groups=%s\n' "$(id -nG "$RUNTIME_USER")"
+        printf 'direct_nopasswd_grants=%s\n' "$NONROOT_NOPASSWD"
         printf 'root_password=%s\n' "$(passwd -S root | awk '{print $2}')"
         SSH_ROOT_LOGIN="$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null | awk 'tolower($1)=="permitrootlogin" {print tolower($2); exit}')"
         [ -n "$SSH_ROOT_LOGIN" ]
@@ -983,32 +1040,50 @@ provision:
       EVIDENCE=/var/lib/nine-lima/evidence
       [ -r "$EVIDENCE/manifest.sha256" ] || { echo "NIN-268: evidence missing; refusing to finalize" >&2; exit 1; }
       (cd "$EVIDENCE" && sha256sum -c manifest.sha256 >/dev/null)
+      RUNTIME_USER="$(/usr/local/sbin/nine-lima-runtime-user)"
+
       # Persist the finalization intent before revoking the last bootstrap
       # grant. A failed post-revoke check can then be repaired by Lima's next
       # root provision instead of stranding the VM in a half-finalized state.
       REQUEST=/var/lib/nine-lima/runtime-finalization-requested
-      printf 'requested_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$REQUEST.tmp"
+      printf 'requested_at=%s\nruntime_user=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$RUNTIME_USER" > "$REQUEST.tmp"
       chown root:root "$REQUEST.tmp"
       chmod 0444 "$REQUEST.tmp"
       mv "$REQUEST.tmp" "$REQUEST"
 
       for group in sudo admin wheel; do
-        if id -nG lima | tr ' ' '\n' | grep -qx "$group"; then
-          gpasswd -d lima "$group" >/dev/null
+        if id -nG "$RUNTIME_USER" | tr ' ' '\n' | grep -qx "$group"; then
+          gpasswd -d "$RUNTIME_USER" "$group" >/dev/null
         fi
       done
 
-      # Disable only direct NOPASSWD grants whose principal is exactly lima.
-      # Group rules and unrelated sudoers syntax are preserved and validated.
-      python3 - <<'PY'
+      # Strip all non-root NOPASSWD rules, any direct rule for RUNTIME_USER,
+      # and any non-root user rule in cloud-init/lima drop-ins while keeping
+      # standard root/group syntax and Defaults intact.
+      RUNTIME_USER="$RUNTIME_USER" python3 - <<'PY'
       import glob, os, re, stat, tempfile
+      runtime_user = os.environ["RUNTIME_USER"]
+      user_rule = re.compile(r"^\s*" + re.escape(runtime_user) + r"(?:\s+|$)")
       paths = ["/etc/sudoers"] + sorted(glob.glob("/etc/sudoers.d/*"))
-      pattern = re.compile(r"^\s*lima\s+.*NOPASSWD\s*:\s*ALL\s*$")
+
+      def should_strip(raw_line: str, path: str) -> bool:
+          s = raw_line.strip()
+          if not s or s.startswith("#") or s.startswith("@include") or s.startswith("Defaults"):
+              return False
+          if user_rule.match(raw_line):
+              return True
+          if "NOPASSWD" in s and not re.match(r"^root(?:\s+|$)", s):
+              return True
+          base = os.path.basename(path)
+          if ("cloud-init" in base or "lima" in base) and not re.match(r"^(?:root|%)(?:\s+|[A-Za-z0-9_-]*\s+)", s):
+              return True
+          return False
+
       for path in paths:
           if not os.path.isfile(path) or os.path.islink(path):
               continue
           data = open(path, encoding="utf-8", errors="strict").read()
-          kept = "".join(line for line in data.splitlines(True) if not pattern.match(line))
+          kept = "".join(line for line in data.splitlines(True) if not should_strip(line, path))
           if kept == data:
               continue
           mode = stat.S_IMODE(os.stat(path).st_mode)
@@ -1036,20 +1111,52 @@ provision:
         systemctl restart sshd.service >/dev/null 2>&1
       fi
 
-      if id -nG lima | tr ' ' '\n' | grep -qE '^(sudo|admin|wheel)$'; then
-        echo "NIN-268: lima still belongs to an administrative group" >&2
+      if id -nG "$RUNTIME_USER" | tr ' ' '\n' | grep -qE '^(sudo|admin|wheel)$'; then
+        echo "NIN-268: $RUNTIME_USER still belongs to an administrative group" >&2
         exit 1
       fi
-      DIRECT="$(python3 -c 'import glob,os,re; p=re.compile(r"^\s*lima\s+.*NOPASSWD\s*:\s*ALL\s*$"); print(sum(sum(bool(p.match(line)) for line in open(path, encoding="utf-8", errors="strict")) for path in ["/etc/sudoers"] + sorted(glob.glob("/etc/sudoers.d/*")) if os.path.isfile(path) and not os.path.islink(path)))')"
+      DIRECT="$(RUNTIME_USER="$RUNTIME_USER" python3 - <<'PY'
+      import glob, os, re
+      u = os.environ["RUNTIME_USER"]
+      user_rule = re.compile(r"^\s*" + re.escape(u) + r"(?:\s+|$)")
+      paths = ["/etc/sudoers"] + sorted(glob.glob("/etc/sudoers.d/*"))
+      count = 0
+      for path in paths:
+          if not os.path.isfile(path) or os.path.islink(path):
+              continue
+          for raw in open(path, encoding="utf-8", errors="strict"):
+              s = raw.strip()
+              if not s or s.startswith("#") or s.startswith("@include") or s.startswith("Defaults"):
+                  continue
+              if user_rule.match(raw) or ("NOPASSWD" in s and not re.match(r"^root(?:\s+|$)", s)):
+                  count += 1
+      print(count)
+      PY
+      )"
       [ "$DIRECT" -eq 0 ]
       [ "$(passwd -S root | awk '{print $2}')" = L ]
       [ "$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null | awk 'tolower($1)=="permitrootlogin" {print tolower($2); exit}')" = no ]
+
+      # Behavioral negative self-check: prove non-interactive sudo actually
+      # fails for the resolved runtime user before recording finalized status.
+      if runuser -u "$RUNTIME_USER" -- sudo -n true >/dev/null 2>&1; then
+        echo "NIN-268: behavioral self-check FAILED — sudo -n true succeeded for $RUNTIME_USER" >&2
+        exit 1
+      fi
+      if runuser -u "$RUNTIME_USER" -- sudo -n -l >/dev/null 2>&1; then
+        echo "NIN-268: behavioral self-check FAILED — sudo -n -l succeeded for $RUNTIME_USER" >&2
+        exit 1
+      fi
+      if runuser -u "$RUNTIME_USER" -- sudo -n id >/dev/null 2>&1; then
+        echo "NIN-268: behavioral self-check FAILED — sudo -n id succeeded for $RUNTIME_USER" >&2
+        exit 1
+      fi
 
       FINAL=/var/lib/nine-lima/runtime-finalized
       {
         printf 'status=finalized\n'
         printf 'finalized_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        printf 'runtime_user=lima\n'
+        printf 'runtime_user=%s\n' "$RUNTIME_USER"
         printf 'administrative_groups=none\n'
         printf 'direct_nopasswd_grants=0\n'
         printf 'root_password=locked\n'
@@ -1059,7 +1166,7 @@ provision:
       chown root:root "$FINAL.tmp"
       chmod 0444 "$FINAL.tmp"
       mv "$FINAL.tmp" "$FINAL"
-      echo "NIN-268: runtime finalizer success — runtime privilege revoked"
+      echo "NIN-268: runtime finalizer success — runtime privilege revoked for $RUNTIME_USER"
 
   - mode: data
     path: /etc/systemd/system/nine-lima-runtime-finalizer.service
@@ -1068,6 +1175,10 @@ provision:
     content: |
       [Unit]
       Description=Nine Lima last-stage runtime privilege finalizer
+      # NIN-374: cloud-final is ordered after multi-user.target. Pulling this
+      # unit from multi-user.target made systemd delete the boot job (ordering
+      # cycle), so sudoers survived every reboot. Pull it from cloud-final
+      # instead, and keep the After edge so it runs once provisioning is done.
       After=cloud-final.service
       ConditionPathExists=/var/lib/nine-lima/runtime-finalization-requested
 
@@ -1077,7 +1188,7 @@ provision:
       RemainAfterExit=yes
 
       [Install]
-      WantedBy=multi-user.target
+      WantedBy=cloud-final.service
 
   # --- Stage C: system — converge, install, verify, then finalize ------------
   - mode: system
@@ -1085,6 +1196,12 @@ provision:
       #!/bin/bash
       set -eux -o pipefail
       export DEBIAN_FRONTEND=noninteractive
+      # NIN-374: Lima injects the host System Proxy into this provision
+      # environment as http(s)_proxy=http://192.168.5.2:<port>, even when the
+      # marker is absent and the guest is meant to be direct. Clear it here;
+      # the proxy path is configured explicitly below (apt.conf / curl -x),
+      # never inherited from this ambient environment.
+      unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 
       # NIN-273: converge proxy config from marker FIRST (writes proxy-only
       # apt config; waits for functional tunnel when present; hard-fails
@@ -1103,7 +1220,6 @@ provision:
       fi
       TAILSCALE_KEY=/usr/share/keyrings/tailscale-archive-keyring.gpg
       TAILSCALE_LIST=/etc/apt/sources.list.d/tailscale.list
-      TAILSCALE_SOURCE="deb [signed-by=$TAILSCALE_KEY] https://pkgs.tailscale.com/stable/ubuntu $TAILSCALE_SUITE main"
       MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
       MARKER="$MOUNT_PT/.proxy-state"
       STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
@@ -1121,13 +1237,37 @@ provision:
         absent) ;;
         *) echo "NIN-266: marker missing or invalid: $MARKER" >&2; exit 1 ;;
       esac
+      # NIN-374: Tailscale's apt repo does not publish every Ubuntu codename
+      # (e.g. 26.10 "stonking" returns 403). Resolve to the first suite the
+      # repo actually serves, preferring the image's own codename, then fall
+      # back to the current LTS (noble). The apt source and key URL both use
+      # the resolved suite so apt never sees an unsupported codename.
+      TAILSCALE_RESOLVED_SUITE=""
+      for candidate in "$TAILSCALE_SUITE" noble; do
+        candidate_code="$(curl "${TAILSCALE_CURL_PROXY[@]}" -s -o /dev/null -m 10 -w '%{http_code}' \
+          "https://pkgs.tailscale.com/stable/ubuntu/dists/${candidate}/Release" 2>/dev/null || true)"
+        case "$candidate_code" in
+          2??)
+            TAILSCALE_RESOLVED_SUITE="$candidate"
+            break
+            ;;
+        esac
+      done
+      if [ -z "$TAILSCALE_RESOLVED_SUITE" ]; then
+        echo "NIN-266: Tailscale repo has neither '$TAILSCALE_SUITE' nor 'noble'" >&2
+        exit 1
+      fi
+      if [ "$TAILSCALE_RESOLVED_SUITE" != "$TAILSCALE_SUITE" ]; then
+        echo "NIN-374: fallback Tailscale suite '$TAILSCALE_SUITE' -> '$TAILSCALE_RESOLVED_SUITE'" >&2
+      fi
+      TAILSCALE_SOURCE="deb [signed-by=$TAILSCALE_KEY] https://pkgs.tailscale.com/stable/ubuntu $TAILSCALE_RESOLVED_SUITE main"
       if [ ! -s "$TAILSCALE_KEY" ] || [ ! -f "$TAILSCALE_LIST" ] \
         || ! grep -qxF "$TAILSCALE_SOURCE" "$TAILSCALE_LIST"; then
         KEY_TMP="$(mktemp)"
         trap 'rm -f "${KEY_TMP:-}"' EXIT
         curl "${TAILSCALE_CURL_PROXY[@]}" --fail --silent --show-error --retry 5 \
           --proto '=https' --tlsv1.2 \
-          "https://pkgs.tailscale.com/stable/ubuntu/${TAILSCALE_SUITE}.noarmor.gpg" \
+          "https://pkgs.tailscale.com/stable/ubuntu/${TAILSCALE_RESOLVED_SUITE}.noarmor.gpg" \
           -o "$KEY_TMP"
         [ -s "$KEY_TMP" ]
         install -m 0644 "$KEY_TMP" "$TAILSCALE_KEY"
@@ -1257,21 +1397,19 @@ provision:
       systemctl is-active cron
       systemctl is-enabled cron
 
-      # NIN-275: guest user services must start at boot without an interactive
-      # login. Resolve the normal interactive account by home/shell rather than
-      # assuming a UID class; Lima can preserve a macOS UID such as 502, below
-      # the usual Linux user range.
-      LIMA_USER="$(awk -F: '$3 >= 500 && $6 ~ /^\/home\// && $7 !~ /(nologin|false)$/ { print $1; exit }' /etc/passwd)"
-      if [ -z "$LIMA_USER" ]; then
-        echo "NIN-275: cannot resolve the guest user for systemd lingering" >&2
-        exit 1
-      fi
+      # NIN-275 / NIN-268: guest user services must start at boot without an
+      # interactive login. Resolve the runtime user dynamically (cidata.env
+      # first, falling back to interactive non-root account discovery).
+      LIMA_USER="$(/usr/local/sbin/nine-lima-runtime-user)"
       loginctl enable-linger "$LIMA_USER"
       loginctl show-user "$LIMA_USER" -p Linger | grep -qx 'Linger=yes'
       # Root provisioning also converges the lingering user-manager environment.
-      # This is build-time work: a day-2 user command never needs to restart the
-      # system user@ unit or otherwise borrow system privilege.
+      # Reload user-environment generators first so any Lima 07-etc-environment
+      # proxy vars purged from /etc/environment by nine-lima-proxy-converge are
+      # dropped from the generator layer before set/unset-environment runs.
       LIMA_UID="$(id -u "$LIMA_USER")"
+      runuser -u "$LIMA_USER" -- env XDG_RUNTIME_DIR="/run/user/$LIMA_UID" \
+        systemctl --user daemon-reload
       case "$STATE" in
         present)
           RUNTIME_PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
@@ -1285,7 +1423,8 @@ provision:
         absent)
           runuser -u "$LIMA_USER" -- env XDG_RUNTIME_DIR="/run/user/$LIMA_UID" \
             systemctl --user unset-environment \
-              http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY
+              http_proxy https_proxy ftp_proxy all_proxy no_proxy \
+              HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY NO_PROXY
           ;;
       esac
       if runuser -u "$LIMA_USER" -- env XDG_RUNTIME_DIR="/run/user/$LIMA_UID" \

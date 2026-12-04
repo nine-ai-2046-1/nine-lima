@@ -20,28 +20,29 @@ Privileged package, service, proxy, firewall, freshness, and configuration work 
 
 ### Requirement: Last-stage one-way runtime finalization
 
-A NEW VM SHALL remain unready until verification succeeds and a last root-owned finalizer removes `lima` from `sudo`, `admin`, and `wheel`, removes direct `lima` NOPASSWD grants without discarding unrelated sudoers syntax, locks root, disables SSH root login, and writes finalization evidence.
+A NEW VM SHALL remain unready until verification passes and a last root-owned finalizer dynamically resolves the non-root runtime user, removes it from `sudo`/`admin`/`wheel`, strips non-root `NOPASSWD` and direct runtime-user sudoers grants, locks root, disables SSH root login, passes behavioral `sudo -n` negative self-checks as that user, and writes finalization evidence recording `runtime_user`.
 
 #### Scenario: First creation
 
 - **WHEN** provisioning and pre-finalizer verification pass
-- **THEN** the finalizer is the last privileged operation
+- **THEN** the finalizer is the last privileged operation and runs behavioral `sudo -n` negative self-checks as the resolved runtime user before recording `status=finalized`
 - **AND** Ready is printed only after unprivileged post-finalization verification passes
 
 #### Scenario: Reprovisioned finalized VM
 
 - **WHEN** an already finalized VM is started and Lima root provision succeeds
-- **THEN** the idempotent finalizer runs at the end of provisioning
+- **THEN** the idempotent finalizer runs at the end of provisioning for the resolved runtime user
 - **AND** runtime privilege remains unavailable
 
 ### Requirement: Root and sudo escalation fail after Ready
 
-The runtime `lima` user SHALL have no effective sudo grant, SHALL not belong to `sudo`, `admin`, or `wheel`, and SHALL not be able to switch to the locked root account. SSH root login SHALL be disabled.
+The resolved runtime user (whether `lima` or a host-derived username such as `magicfuture`) SHALL have no effective sudo grant, SHALL not belong to `sudo`, `admin`, or `wheel`, and SHALL not be able to switch to the locked root account. SSH root login SHALL be disabled.
 
 #### Scenario: Negative privilege proof
 
 - **WHEN** finalization evidence exists and the VM is Ready
-- **THEN** `sudo -n true`, `sudo -n id`, and `sudo -n -l` fail for `lima`
+- **THEN** `sudo -n true`, `sudo -n id`, and `sudo -n -l` fail for the active runtime user
+- **AND** `runtime_user` recorded in `pre-finalizer.txt` and `runtime-finalized` matches `id -un` of the active shell
 - **AND** `id`/`groups` show no administrative group
 - **AND** `su` cannot enter root
 - **AND** finalization evidence records locked root and disabled SSH root login

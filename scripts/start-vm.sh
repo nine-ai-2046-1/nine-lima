@@ -77,55 +77,26 @@ fi
 
 INSTANCE_YAML="$HOME/.lima/$VM_NAME/lima.yaml"
 [ -f "$INSTANCE_YAML" ] || { echo "ERROR: missing instance config $INSTANCE_YAML" >&2; exit 1; }
-# Lima resolves the provision list into the instance on first creation. Apply
-# the selected policy render to that existing instance before start so future
-# template fixes actually run in root provisioning, rather than only changing
-# the reusable deployed template.
-RENDERED="$(mktemp)"
-trap 'rm -f "$RENDERED"' EXIT
-if [ "$PROXY_GIVEN" = 1 ]; then
-  sed "s/__NIN273_PROXY_PORT__/${PROXY_PORT_OPT}/g" \
-    "$SCRIPT_DIR/../templates/hardened.yaml" > "$RENDERED"
-else
-  sed '/^# NIN273-PORTFORWARDS-START$/,/^# NIN273-PORTFORWARDS-END$/d' \
-    "$SCRIPT_DIR/../templates/hardened.yaml" > "$RENDERED"
-fi
+TEMPLATE_SRC="$SCRIPT_DIR/../templates/hardened.yaml"
+[ -f "$TEMPLATE_SRC" ] || { echo "ERROR: missing template $TEMPLATE_SRC" >&2; exit 1; }
+# Lima resolves the provision and portForwards lists into the instance on first
+# creation. Synchronize both from templates/hardened.yaml before start so
+# template hardening and full 1..65535 port-forwarding suppression take effect.
 TEMPLATE_DST="$HOME/.lima/_templates/hardened.yaml"
 mkdir -p "$(dirname "$TEMPLATE_DST")"
-cp "$RENDERED" "$TEMPLATE_DST"
+if [ -f "$TEMPLATE_DST" ] && ! cmp -s "$TEMPLATE_SRC" "$TEMPLATE_DST"; then
+  cp "$TEMPLATE_DST" "$TEMPLATE_DST.bak.$(date +%Y%m%d%H%M%S)"
+fi
+cp "$TEMPLATE_SRC" "$TEMPLATE_DST"
+limactl template validate "$TEMPLATE_DST"
 ruby -ryaml -e '
   instance_path, template_path = ARGV
   instance = YAML.load_file(instance_path)
   template = YAML.load_file(template_path)
   instance["provision"] = template["provision"]
+  instance["portForwards"] = template["portForwards"]
   File.write(instance_path, "# HARDENED Lima template (resolved instance)\n" + YAML.dump(instance))
-' "$INSTANCE_YAML" "$RENDERED"
-rm -f "$RENDERED"
-trap - EXIT
-
-if [ "$PROXY_GIVEN" = 1 ]; then
-  if grep -q '^portForwards:' "$INSTANCE_YAML"; then
-    awk -v p="$PROXY_PORT_OPT" '
-      /^portForwards:$/ { print; inf=1; next }
-      inf && /guestPort:/ { sub(/guestPort: [0-9]+/, "guestPort: " p); print; inf=0; next }
-      { print }
-    ' "$INSTANCE_YAML" > "$INSTANCE_YAML.tmp"
-    mv "$INSTANCE_YAML.tmp" "$INSTANCE_YAML"
-  else
-    printf '\nportForwards:\n  - guestPort: %s\n    ignore: true\n' \
-      "$PROXY_PORT_OPT" >> "$INSTANCE_YAML"
-  fi
-else
-  if grep -q '^portForwards:' "$INSTANCE_YAML"; then
-    awk '
-      /^portForwards:$/ { inf=1; next }
-      inf && /guestPort:/ { next }
-      inf && /^[[:space:]]*ignore:/ { inf=0; next }
-      { print }
-    ' "$INSTANCE_YAML" > "$INSTANCE_YAML.tmp"
-    mv "$INSTANCE_YAML.tmp" "$INSTANCE_YAML"
-  fi
-fi
+' "$INSTANCE_YAML" "$TEMPLATE_SRC"
 limactl template validate "$INSTANCE_YAML"
 
 echo "==> proxy supervisor: waiting for the provision-time tunnel"

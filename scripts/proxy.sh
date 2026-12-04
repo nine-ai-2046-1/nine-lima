@@ -520,16 +520,21 @@ cmd_sync_env() { # $1 = vm
     echo "sync-env[$vm]: ControlMaster bounced — limactl shell now sees '$fresh'"
   fi
 
-  # 3) systemd --user manager: set (present) / unset (absent) the proxy vars.
-  #    This is entirely user-side. If stale state survives unset, fail with a
-  #    reboot/restart hint; the VM must never borrow system sudo to repair it.
+  # 3) systemd --user manager: reload user-environment generators first (so any
+  #    Lima 07-etc-environment proxy vars purged from /etc/environment by
+  #    nine-lima-proxy-converge are dropped from the generator layer), then
+  #    set (present) / unset (absent) the proxy vars. This is entirely user-side.
+  if ! guest_ssh "$vm" "systemctl --user daemon-reload"; then
+    echo "sync-env[$vm]: ERROR systemctl --user daemon-reload failed" >&2
+    exit 1
+  fi
   if [ "$state" = "present" ]; then
     if ! guest_ssh "$vm" "systemctl --user set-environment http_proxy=$PROXY_URL https_proxy=$PROXY_URL HTTP_PROXY=$PROXY_URL HTTPS_PROXY=$PROXY_URL no_proxy=127.0.0.1,localhost,::1 NO_PROXY=127.0.0.1,localhost,::1"; then
       echo "sync-env[$vm]: ERROR systemctl set-environment failed" >&2
       exit 1
     fi
   else
-    if ! guest_ssh "$vm" "systemctl --user unset-environment http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"; then
+    if ! guest_ssh "$vm" "systemctl --user unset-environment http_proxy https_proxy ftp_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY NO_PROXY"; then
       echo "sync-env[$vm]: ERROR systemctl unset-environment failed" >&2
       exit 1
     fi

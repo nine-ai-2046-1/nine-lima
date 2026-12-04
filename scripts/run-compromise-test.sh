@@ -67,14 +67,14 @@ for artifact in "$SHARED_PATH.attacker" "$HOME/lima-shared/.nin267-create-attack
 done
 INSTANCE_YAML="$HOME/.lima/$VM/lima.yaml"
 if [ -r "$INSTANCE_YAML" ] && grep -qE '^[[:space:]]*hostLoopback:[[:space:]]*false[[:space:]]*$' "$INSTANCE_YAML"; then ok "host Lima config enforces hostLoopback=false"; else bad "host Lima config does not enforce hostLoopback=false"; fi
-NONLOOP_SSH="$(lsof -nP -iTCP:"$SSH_PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $9 !~ /^127[.]0[.]0[.]1:/ {print $9}')"
+NONLOOP_SSH="$({ lsof -nP -iTCP:"$SSH_PORT" -sTCP:LISTEN 2>/dev/null || true; } | awk 'NR>1 && $9 !~ /^127[.]0[.]0[.]1:/ {print $9}')"
 [ -z "$NONLOOP_SSH" ] && ok "VM SSH listener $SSH_PORT is host-loopback-only" || bad "VM SSH listener is exposed non-loopback: $NONLOOP_SSH"
 MARKER="$HOME/lima-shared/.proxy-state"
 if [ -r "$MARKER" ]; then
   STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
   PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
   if [ "$STATE" = present ] && [[ "$PORT" =~ ^[0-9]+$ ]]; then
-    NONLOOP_PROXY="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $9 !~ /^127[.]0[.]0[.]1:/ {print $9}')"
+    NONLOOP_PROXY="$({ lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true; } | awk 'NR>1 && $9 !~ /^127[.]0[.]0[.]1:/ {print $9}')"
     [ -z "$NONLOOP_PROXY" ] && ok "selected proxy $PORT is host-loopback-only" || bad "selected proxy $PORT is exposed non-loopback: $NONLOOP_PROXY"
   else
     skip "proxy bind check: marker is explicit absent/direct mode"
@@ -82,7 +82,7 @@ if [ -r "$MARKER" ]; then
 else
   bad "global proxy marker is unreadable during proof"
 fi
-NONLOOP_RELAY="$(lsof -nP -iTCP:7891 -sTCP:LISTEN 2>/dev/null | awk 'NR>1 && $9 !~ /^127[.]0[.]0[.]1:/ {print $9}')"
+NONLOOP_RELAY="$({ lsof -nP -iTCP:7891 -sTCP:LISTEN 2>/dev/null || true; } | awk 'NR>1 && $9 !~ /^127[.]0[.]0[.]1:/ {print $9}')"
 [ -z "$NONLOOP_RELAY" ] && ok "SSRF relay 7891 is absent or host-loopback-only" || bad "SSRF relay 7891 is exposed non-loopback: $NONLOOP_RELAY"
 
 # Remove host fixtures now; the trap remains idempotent for failure paths.

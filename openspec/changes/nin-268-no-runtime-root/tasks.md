@@ -12,4 +12,5 @@
 - [x] 2.4 Prove unprivileged verify, outbound/proxy, OpenCode 401/401/200, cron, Tailscale, and firewall behavior.
 - [x] 2.5 Prove same-policy restart, proxy/direct round-trip, and reboot persistence remain finalized.
 - [x] 2.6 Delete only the disposable VM, restore the initially absent global marker/fixtures, and retain proof logs under `/tmp`.
-- [ ] 3.1 Commit and push `dev/enhancement`, fast-forward and push `main`, post Linear evidence, and move only NIN-268 to ReadyForReview.
+- [x] 3.1 Commit and push `dev/enhancement`, post Linear evidence, and move NIN-268 to ReadyForReview.
+- [x] 3.2 Address reviewer re-review findings on `dev/enhancement`: replace hardcoded `lima` user assumptions with dynamic runtime-user resolution (`LIMA_CIDATA_USER` + `getent passwd` fallback), strip all non-root `NOPASSWD` and runtime-user sudoers grants, enforce behavioral `runuser -u "$RUNTIME_USER" -- sudo -n` negative self-checks before writing `runtime-finalized`, assert `runtime_user == id -un` in `verify-vm.sh` and `compromise-guest.sh`, purge Lima `07-etc-environment.sh` proxy leakage from `/etc/environment`, disable host auto-port-forwarding (`guestIP: "0.0.0.0"`, `guestIPMustBeZero: false`, `guestPortRange: [1, 65535]`, `proto: any`, `ignore: true`), and prove end-to-end on a disposable `magicfuture` VM across create, compromise-test, and reboot.
