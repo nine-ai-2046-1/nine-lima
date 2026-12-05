@@ -131,6 +131,10 @@ cat <<'EOF'
 Next steps:
   cd <your-project>
   lima-cli create-vm          # create & finalize a hardened VM (add --proxy PORT if using a host proxy)
-  lima-cli start-vm           # start an existing VM (add --proxy PORT or omit for direct outbound)
+  lima-cli start-vm           # nine-lima start (marker → ensure → converge → sync-env)
+  lima-cli start|stop|shell|list   # thin limactl front door; start is NOT start-vm
   lima-cli verify-vm          # verify runtime privilege lockdown, freshness, network & mounts
+
+lima-cli start only runs limactl start. Policy start remains lima-cli start-vm.
+Official lima is unchanged: lima stop still does not stop a VM.
 EOF

@@ -23,7 +23,7 @@ installs the toolchain, and verifies the result.
 | Path | Role |
 |---|---|
 | `install.sh` | One-line macOS installer (no Admin/sudo): clones/updates `~/.local/share/nine-lima-src` (with `gh repo clone` fallback for private repos) and runs `lima-cli setup` |
-| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `check-drift`, `proxy` |
+| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `check-drift`, `proxy`, plus a thin `limactl` front door for `start` / `stop` / `shell` / `list` / `restart` / `delete` / `remove` / `rm` (NIN-393). `start` is not `start-vm`. Official `lima` is not replaced |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
 | `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy, optionally authenticates Tailscale, optionally configures OpenCode credentials from secure stdin, and runs verification (no skill downloads — NIN-279) |
 | `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT`; configured OpenCode services restart after env convergence |

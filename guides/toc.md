@@ -117,7 +117,8 @@ No Lima forwarding, Serve, Funnel, or OpenTunnel endpoint is created.
 ```bash
 ./bin/lima-cli setup        # 一次性：裝 Lima + 部署 CLI/模板/guides/skills
 lima-cli create-vm          # 喺 project 目錄：建加固 VM（名 = folder 名）
-lima-cli start-vm           # start an existing VM (add --proxy <port> for the host-proxy path)
+lima-cli start-vm           # nine-lima start (marker → ensure → converge → sync-env)
+lima-cli start|stop|shell|list   # thin limactl; start is NOT start-vm
 lima-cli verify-vm          # 14 項驗證
 lima-cli check-drift        # NIN-280: detect template drift (repo/deployed/instance), read-only, exit 1 on drift
 ```
@@ -148,11 +149,12 @@ lima-cli check-drift        # NIN-280: detect template drift (repo/deployed/inst
 # 1. 確保 PATH 載入
 export PATH="$HOME/.local/bin:$PATH"
 
-# 2. 睇下現有 VM
-limactl list
+# 2. 睇下現有 VM（薄轉 limactl list）
+lima-cli list
 
-# 3. 直接入去 Ubuntu 開工
-limactl shell hardened
+# 3. 直接入去 Ubuntu 開工（薄轉 limactl shell）
+lima-cli shell hardened
+# 官方 lima 唔改：lima stop 仍然唔會停 VM。停機用 lima-cli stop <name>。
 
 # 4. 跑安全驗證測試
 bash ~/lima-shared/verify-security.sh

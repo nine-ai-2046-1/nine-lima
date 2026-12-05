@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ====================================================================
 # lima-cli — 加固 Lima VM 一鍵開箱 CLI（nine-lima）
-# 用法: lima-cli setup | create-vm [name] | verify-vm [name] | version | help
+# 用法: lima-cli setup | create-vm | start-vm | verify-vm | check-drift | proxy | version | help
+#       lima-cli start|stop|shell|list|restart|delete|remove|rm   （薄轉 limactl；start ≠ start-vm）
 #
 # 路徑規則：CLI 自己解析 assets（templates/scripts）位置，
 #           但一切預設值/工作目錄以「用家當時 CWD」為準，永不 cd 入安裝目錄。
@@ -52,6 +53,13 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
   lima-cli start-vm [name] [--proxy PORT]  Start an existing VM (NIN-291: wraps
                      limactl start + the nine-lima start steps — marker write →
                      ensure → guest converge → sync-env). name defaults to the folder name
+  lima-cli start [args...]             Thin limactl start only. NOT start-vm: does not run
+                     start-vm.sh or marker → ensure → converge → sync-env
+  lima-cli stop|shell|list [args...]   Thin limactl front door (same verb, same remaining args)
+  lima-cli restart [args...]           Thin limactl restart
+  lima-cli delete|remove|rm INSTANCE [INSTANCE...]
+                     Thin limactl delete. INSTANCE is required. No folder-name
+                     default, and no automatic -y / --tty=false
   lima-cli verify-vm [name] [--freshness-only|--compromise-test]
                                        Verify all checks, only freshness, or run the
                                        NIN-267 unprivileged assumed-compromise attacks
@@ -99,19 +107,50 @@ proxy 子指令（scripts/proxy.sh）:
   （marker 由 create-vm --proxy 寫入，冇 detect 子指令 — 唔會探測任何 port）
 
 語義:
-  * 所有指令喺「用家當時所在目錄」執行，預設值（VM 名）亦取自該目錄名
+  * 所有指令喺「用家當時所在目錄」執行
+  * create-vm / start-vm / verify-vm / proxy 嘅預設 VM 名取自該目錄名
+  * start|stop|shell|list|restart|delete|remove|rm 唔用目錄名做預設，原樣傳俾 limactl
   * CLI 安裝喺 ~/.local/bin，assets 喺 ~/.local/share/lima-cli — 與 CWD 無關
+  * 官方 lima（~/.local/bin/lima）唔係呢個 front door，setup 亦唔會覆蓋佢。
+    lima stop 仍然唔會停 VM；要停請用 lima-cli stop INSTANCE
 
 例子:
   cd ~/projects/my-app && lima-cli create-vm        # 建 VM 名 my-app
   lima-cli verify-vm my-app                         # 驗證
   lima-cli verify-vm my-app --freshness-only        # NIN-269: point-in-time APT/npm freshness
   lima-cli verify-vm my-app --compromise-test       # NIN-267: bounded attacker simulation, no sudo
-  lima-cli start-vm my-app --proxy 9999             # start + all outbound via host port 9999
-  lima-cli start-vm my-app                          # start + direct network
+  lima-cli start-vm my-app --proxy 9999             # nine-lima start + host proxy port 9999
+  lima-cli start-vm my-app                          # nine-lima start + direct network
+  lima-cli start my-app                             # thin limactl start only, NOT start-vm
+  lima-cli stop my-app                              # thin limactl stop
+  lima-cli shell my-app                             # thin limactl shell
+  lima-cli list                                     # thin limactl list
   lima-cli check-drift                              # detect template drift (repo/deployed/instances)
-  limactl shell my-app                              # 進入 VM
 EOF
+}
+
+# NIN-393: explicit instance = a non-option argument. Flags do not count.
+# "--" ends flag parsing. Empty strings do not count.
+thin_has_instance() {
+  local arg ended=0
+  for arg in "$@"; do
+    if [ "$ended" -eq 1 ]; then
+      if [ -n "$arg" ]; then
+        return 0
+      fi
+      continue
+    fi
+    case "$arg" in
+      --) ended=1 ;;
+      -*) ;;
+      *)
+        if [ -n "$arg" ]; then
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
 }
 
 cmd="${1:-help}"
@@ -138,6 +177,11 @@ case "$cmd" in
       *) echo "⚠️  記得將 ~/.local/bin 加入 PATH: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
     esac
     echo "   下一步: cd <project> && lima-cli create-vm"
+    echo "   日常生命週期（薄轉 limactl，唔經 start-vm.sh）:"
+    echo "     lima-cli list"
+    echo "     lima-cli start|stop|shell <name>     # start 只係 limactl start，≠ start-vm"
+    echo "     lima-cli remove <name>               # 必須寫明 instance 名"
+    echo "   官方 lima 唔改：lima stop 仍然唔會停 VM。"
     ;;
 
   create-vm)
@@ -224,6 +268,24 @@ case "$cmd" in
 
   help|--help|-h)
     usage
+    ;;
+
+  # NIN-393 thin front door. Verbs are the non-reserved names documented by
+  # limactl 2.3.0 (delete aliases: remove, rm). Not start-vm. No CWD default.
+  # Do not inject -y / --tty=false. Do not rewrite the verb.
+  # Other limactl names, including the list alias ls, stay unknown here.
+  start|stop|shell|list|restart|delete|remove|rm)
+    export PATH="$HOME/.local/bin:$PATH"
+    case "$cmd" in
+      delete|remove|rm)
+        if ! thin_has_instance "$@"; then
+          echo "lima-cli: ${cmd} 需要明確嘅 INSTANCE 名。唔會用當前資料夾名，亦唔會自動加 -y / --tty=false。" >&2
+          usage >&2
+          exit 1
+        fi
+        ;;
+    esac
+    exec limactl "$cmd" "$@"
     ;;
 
   *)

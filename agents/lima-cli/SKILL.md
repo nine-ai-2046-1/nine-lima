@@ -1,6 +1,6 @@
 ---
 name: lima-cli
-description: Use when the user wants to create, set up, start, verify or troubleshoot a hardened Lima VM — triggers like "create a VM", "hardened lima", "lima vm", "start a vm for opencode/python/node", "verify the vm", "開 VM", "建 VM", "開箱 VM", "lima-cli". One-shot bootstrap wrapping: lima-cli setup | create-vm | start-vm | verify-vm.
+description: Use when the user wants to create, set up, start, stop, shell, list, verify or troubleshoot a hardened Lima VM — triggers like "create a VM", "hardened lima", "lima vm", "start a vm for opencode/python/node", "stop the vm", "verify the vm", "開 VM", "建 VM", "開箱 VM", "lima-cli". One-shot bootstrap wrapping: lima-cli setup | create-vm | start-vm | verify-vm, plus thin limactl start|stop|shell|list. lima-cli start is not start-vm.
 ---
 
 # lima-cli — 加固 Lima VM 一鍵開箱
@@ -20,13 +20,19 @@ description: Use when the user wants to create, set up, start, verify or trouble
 | `lima-cli setup` | 一次性：裝 Lima（免 Admin + SHA256 校驗）+ 部署 CLI / 模板 / guides / skills |
 | `lima-cli create-vm [name] [flags]` | 建加固 VM（建完自動跑 14 項驗證） |
 | `lima-cli start-vm [name] [--proxy PORT]` | Start an existing VM (NIN-291): wraps `limactl start` + marker → ensure → guest converge → sync-env; `--proxy` = host-proxy port (1-65535, no default, no auto-detect), omit = direct network |
+| `lima-cli start [args...]` | Thin `limactl start` only. **Not** `start-vm`: does not run `start-vm.sh` or marker → ensure → converge → sync-env. No folder-name default |
+| `lima-cli stop` / `shell` / `list [args...]` | Thin `limactl` front door (NIN-393). Same verb, remaining args unchanged. No folder-name default |
+| `lima-cli restart [args...]` | Thin `limactl restart` |
+| `lima-cli delete` / `remove` / `rm INSTANCE` | Thin `limactl delete`. An explicit instance name is required. No folder-name default, no automatic `-y` / `--tty=false` |
 | `lima-cli verify-vm [name]` | Full verification, including runtime privilege lockdown, point-in-time APT/npm freshness, toolchain, outbound, read-only mounts and network posture |
 | `lima-cli verify-vm [name] --freshness-only` | Read-only NIN-269 freshness check: APT/holds/security candidates/timers/dry run, reboot state, and OpenCode npm `latest` |
 | `lima-cli verify-vm [name] --compromise-test` | NIN-267 unprivileged assumed-compromise containment suite (proves no escalation + host/LAN isolation) |
 | `lima-cli check-drift [name]` | NIN-280: read-only three-way template drift check (repo template vs deployed `~/.lima/_templates/hardened.yaml` vs instance `lima.yaml`); no name = host-wide, a name = that VM only; exit 0 clean / 1 drift / 2 usage error; never writes, never probes a port |
 | `lima-cli create-vm --dry-run` | 預覽會建咩（唔真係建） |
 
-- **VM 名預設 = 當前資料夾名**（lowercase + sanitize）。例：喺 `~/projects/my-app` 打 `lima-cli create-vm` → VM 名 `my-app`
+- **create-vm / start-vm / verify-vm / proxy 嘅 VM 名預設 = 當前資料夾名**（lowercase + sanitize）。例：喺 `~/projects/my-app` 打 `lima-cli create-vm` → VM 名 `my-app`
+- **start / stop / shell / list / restart / delete / remove / rm 唔用資料夾名做預設**，原樣轉去 `limactl`
+- 官方 `lima`（`~/.local/bin/lima`）唔會被 setup 覆蓋。`lima stop` 仍然唔會停 VM；要用 `lima-cli stop <名>`
 - create-vm flags：`--cpus N`、`--memory SIZE`、`--disk SIZE`
 
 ## 標準工作流
@@ -34,8 +40,8 @@ description: Use when the user wants to create, set up, start, verify or trouble
 1. 唔確定裝好未 / 新機器 → `lima-cli setup`
 2. 由用家 project 目錄跑 `lima-cli create-vm [名]`（首次約 7 分鐘）
 3. 完成會自動跑 verify — **全 PASS 先好告知用家成功**；有 FAIL 就按輸出排查
-4. 之後每次啟動已存在 VM → `lima-cli start-vm [名] [--proxy <port>]`（NIN-291，唔使記 limactl）
-5. 之後用家入 VM：`export PATH="$HOME/.local/bin:$PATH" && limactl shell <名>`
+4. 之後每次啟動已存在 VM → `lima-cli start-vm [名] [--proxy <port>]`（NIN-291，九 lima 政策啟動）。`lima-cli start <名>` 只係薄轉 `limactl start`，唔跑 marker → ensure → converge → sync-env
+5. 之後用家入 VM：`lima-cli shell <名>`（薄轉 `limactl shell`）
 
 ## 安全原則（nine-lima 指南）
 
@@ -48,6 +54,6 @@ description: Use when the user wants to create, set up, start, verify or trouble
 
 ## Troubleshooting
 
-- VM 狀態：`limactl list`；停止/刪除：`limactl stop|delete <名>`；啟動：`lima-cli start-vm <名> [--proxy <port>]`
+- VM 狀態：`lima-cli list`；停止：`lima-cli stop <名>`；進入：`lima-cli shell <名>`；刪除：`lima-cli remove <名>`（必須寫名）。政策啟動：`lima-cli start-vm <名> [--proxy <port>]`。`lima-cli start` ≠ `start-vm`。官方 `lima stop` 唔會停 VM
 - Guest 內：`cloud-init status`、`sudo tail -50 /var/log/cloud-init-output.log`
 - 指南全套：`~/lima-shared/nine-lima/guides/`（Mac 同 VM 入面都見到，唯讀），由 `toc.md` 開始
