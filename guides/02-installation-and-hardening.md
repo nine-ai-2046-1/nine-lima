@@ -124,6 +124,11 @@ lima-cli start-vm <name> [--proxy <port>]
 > `start-vm` only starts EXISTING VMs; create new ones with `create-vm`.
 > A bare `limactl start` bypasses marker management (see the D-004 residual
 > in decisions.md) and is NOT the supported way to start these VMs.
+> `lima-cli start <name>` is only that thin `limactl start`. It does not run
+> marker → ensure → converge → sync-env. The nine-lima start remains
+> `lima-cli start-vm`. Everyday stop / shell / list go through
+> `lima-cli stop|shell|list`. Official `lima` is unchanged: `lima stop` still
+> does not stop a VM.
 
 ### Tailscale installation, autostart, and optional authentication
 

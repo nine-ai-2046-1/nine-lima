@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-05
+goal: "lima-cli start|stop|shell|list (and restart/delete/remove/rm) are a thin limactl front door after onboard setup; start is not start-vm; remove requires an explicit name; official lima is untouched"

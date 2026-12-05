@@ -59,10 +59,23 @@ limactl shell oc2     # 進入 oc2
 當某個專案暫時唔用，停用該 VM 可即時將 RAM 完整釋放返畀 macOS：
 ```bash
 limactl stop sandbox         # 停止並釋放其記憶體
-lima-cli start-vm sandbox    # wake it again — the documented start command (NIN-291),
-                             # no limactl to remember; add --proxy <port> to (re)apply
-                             # the host-proxy path, omit it for direct network
+lima-cli start-vm sandbox    # wake it again — the documented nine-lima start (NIN-291),
+                             # marker → ensure → converge → sync-env; add --proxy <port>
+                             # to (re)apply the host-proxy path, omit it for direct network
 ```
+
+日常 list / stop / shell 亦可以經 `lima-cli` 薄轉 `limactl`（NIN-393）：
+
+```bash
+lima-cli list
+lima-cli stop sandbox
+lima-cli shell sandbox
+lima-cli start sandbox       # thin limactl start only — NOT start-vm
+lima-cli remove sandbox      # explicit instance required; no folder-name default
+```
+
+`lima-cli start` does not run marker → ensure → converge → sync-env. Official
+`lima` is unchanged, so `lima stop` still does not stop a VM.
 
 ---
 

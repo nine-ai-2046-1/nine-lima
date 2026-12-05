@@ -112,9 +112,10 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ### Q3: 怎樣完全關閉 VM 以省電？
 ```bash
-limactl stop oc1
-limactl stop oc2
+lima-cli stop oc1
+lima-cli stop oc2
 ```
+這是薄轉 `limactl stop`。官方 `lima stop` 仍然唔會停 VM。政策啟動用 `lima-cli start-vm`，唔好用 `lima-cli start`（後者只係 `limactl start`，唔跑 marker → ensure → converge → sync-env）。
 
 ### Q4: 怎樣驗證安全防禦是否依然生效？
 任何時候都可以執行測試套件進行全方位檢查：

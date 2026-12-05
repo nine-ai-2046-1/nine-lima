@@ -105,7 +105,8 @@ fi
 
 echo "═══ Phase 2: deploy → live locations ═══"
 
-# 2.1 CLI
+# 2.1 CLI. NIN-393: this copy is the limactl front door. Do not install or
+# replace ~/.local/bin/lima or ~/.local/lima-*/bin/lima (official Lima).
 put "$SRC_ROOT/bin/lima-cli" "$HOME/.local/bin/lima-cli" 755
 
 # 2.2 模板（有改動先備份現有；templates/hardened.yaml 現已無占位符，可直接部署及驗證）
