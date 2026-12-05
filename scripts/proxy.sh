@@ -145,9 +145,62 @@ host_proxy_up() { # probes the USER-SPECIFIED port from the marker (not a detect
   nc -z -w1 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1
 }
 
+# Numeric pids only. Bash's kill is a builtin, so it ignores a PATH stub and
+# cannot be told apart from a real signal in tests. Disable the builtin once
+# and use the external kill (production PATH, or a test double).
+pid_signal() {
+  enable -n kill 2>/dev/null || true
+  kill "$@"
+}
+
 # --- filtering relay (SSRF fence) -------------------------------------
+# True when pid is a live nine-lima proxy-relay.py on RELAY_PORT.
+# TCP 7891 alone is not identity: a foreign socks listener (MuCloud) can
+# own that port while marker=absent. pgrep's own argv contains the search
+# text, so ignore pgrep and require the script's listen/upstream shape.
+relay_pid_is_ours() {
+  local pid="${1:-}" cmd
+  [ -n "$pid" ] || return 1
+  pid_signal -0 "$pid" 2>/dev/null || return 1
+  cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  case "$cmd" in
+    pgrep\ *|*/pgrep\ *) return 1 ;;
+  esac
+  printf '%s\n' "$cmd" | grep -E -q "(^|[[:space:]])([^[:space:]]*/)?proxy-relay\\.py[[:space:]]+${RELAY_PORT}[[:space:]]+[0-9]+([[:space:]]|\$)"
+}
+
+# Our SSRF relay process is present (pidfile and/or cmdline). A listener on
+# 127.0.0.1:7891 that is not this process must not count as the relay.
 relay_up() {
-  nc -z -w1 127.0.0.1 "$RELAY_PORT" >/dev/null 2>&1
+  local pid candidate
+  if [ -f "$RELAY_PID_FILE" ]; then
+    pid="$(tr -cd '0-9' < "$RELAY_PID_FILE" 2>/dev/null || true)"
+    if relay_pid_is_ours "$pid"; then
+      return 0
+    fi
+  fi
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    if relay_pid_is_ours "$candidate"; then
+      return 0
+    fi
+  done < <(pgrep -f "proxy-relay\\.py ${RELAY_PORT}" || true)
+  return 1
+}
+
+# True only when the process that is actually listening on the relay port
+# is our proxy-relay. nc -z is not enough: a foreign 7891 listener would
+# look bound while our process is still starting or has failed to bind.
+relay_bound() {
+  local pid
+  command -v lsof >/dev/null 2>&1 || return 1
+  while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
+    if relay_pid_is_ours "$pid"; then
+      return 0
+    fi
+  done < <(lsof -nP -iTCP:"$RELAY_PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print $2}')
+  return 1
 }
 
 start_relay() { # idempotent — one host-wide relay serves all VMs (marker port)
@@ -173,21 +226,24 @@ start_relay() { # idempotent — one host-wide relay serves all VMs (marker port
     echo "relay: ERROR missing $SCRIPT_DIR/proxy-relay.py" >&2
     exit 1
   fi
-  # kill stale pid if any
+  # Drop a stale pidfile. Kill only when it still names our relay;
+  # a recycled pid (foreign 7891 listener) must be left alone.
   if [ -f "$RELAY_PID_FILE" ]; then
     local old; old="$(cat "$RELAY_PID_FILE" 2>/dev/null || true)"
-    [ -n "$old" ] && kill "$old" 2>/dev/null || true
+    if relay_pid_is_ours "$old"; then
+      pid_signal "$old" 2>/dev/null || true
+    fi
     rm -f "$RELAY_PID_FILE"
   fi
   nohup "$py" "$SCRIPT_DIR/proxy-relay.py" "$RELAY_PORT" "$want_up" \
     >>"$PID_FILE_DIR/nine-lima-proxy-relay.log" 2>&1 &
   local pid=$!
   echo "$pid" > "$RELAY_PID_FILE"
-  # wait for bind
+  # wait until OUR process owns the listen socket, not merely until 7891 accepts
   local i
   for i in $(seq 1 20); do
-    relay_up && { echo "relay: up (pid $pid)127.0.0.1:${RELAY_PORT} → 127.0.0.1:${want_up}"; return 0; }
-    kill -0 "$pid" 2>/dev/null || break
+    relay_bound && { echo "relay: up (pid $pid)127.0.0.1:${RELAY_PORT} → 127.0.0.1:${want_up}"; return 0; }
+    pid_signal -0 "$pid" 2>/dev/null || break
     sleep 0.5
   done
   echo "relay: ERROR failed to start (see $PID_FILE_DIR/nine-lima-proxy-relay.log)" >&2
@@ -197,7 +253,7 @@ start_relay() { # idempotent — one host-wide relay serves all VMs (marker port
 relay_upstream() { # echoes upstream port of the running relay, else empty
   [ -f "$RELAY_PID_FILE" ] || return 0
   local pid; pid="$(cat "$RELAY_PID_FILE" 2>/dev/null || true)"
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || { echo ""; return 0; }
+  relay_pid_is_ours "$pid" || { echo ""; return 0; }
   # cmdline: ... proxy-relay.py <listen> <upstream>
   ps -p "$pid" -o command= 2>/dev/null | awk '{print $NF}'
 }
@@ -205,17 +261,19 @@ relay_upstream() { # echoes upstream port of the running relay, else empty
 stop_relay() {
   if [ -f "$RELAY_PID_FILE" ]; then
     local pid; pid="$(cat "$RELAY_PID_FILE" 2>/dev/null || true)"
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
+    if relay_pid_is_ours "$pid"; then
+      pid_signal "$pid" 2>/dev/null || true
       echo "stop_relay: terminated relay pid $pid"
     fi
     rm -f "$RELAY_PID_FILE"
   fi
-  # belt & braces: anything still holding the relay port
-  local pids
-  pids="$(pgrep -f "proxy-relay\.py ${RELAY_PORT}" || true)"
+  # Stray nine-lima relays only. Do not signal a foreign process that
+  # happens to listen on TCP 7891.
+  local pids pid
+  pids="$(pgrep -f "proxy-relay\\.py ${RELAY_PORT}" || true)"
   for pid in $pids; do
-    kill "$pid" 2>/dev/null || true
+    relay_pid_is_ours "$pid" || continue
+    pid_signal "$pid" 2>/dev/null || true
     echo "stop_relay: terminated stray relay pid $pid"
   done
 }
@@ -230,7 +288,7 @@ tunnel_alive() { # $1 = vm — pid exists, is alive, AND is really our ssh -R
   [ -f "$pf" ] || return 1
   local pid; pid="$(cat "$pf" 2>/dev/null || true)"
   [ -n "$pid" ] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
+  pid_signal -0 "$pid" 2>/dev/null || return 1
   # guard against pid recycling: must be ssh with our -R to the fixed relay
   # side (port-agnostic on the guest side — works for any marker port).
   # [0-9][0-9]* not [0-9]+ / [0-9]\+: portable across grep(BRE)/pgrep(ERE).
@@ -295,7 +353,7 @@ kill_vm_tunnels() { # $1 = vm
   local vm="$1" pids pid
   pids="$(pgrep -f "ssh .*-R 127\.0\.0\.1:[0-9][0-9]*:127\.0\.0\.1:${RELAY_PORT}.*lima-${vm}\$" || true)"
   for pid in $pids; do
-    kill "$pid" 2>/dev/null || true
+    pid_signal "$pid" 2>/dev/null || true
     echo "kill_vm_tunnels[$vm]: terminated orphan/dedicated tunnel pid $pid"
   done
   rm -f "$(pid_file "$vm")"
@@ -340,12 +398,12 @@ establish_tunnel() {
       echo "ensure[$vm]: tunnel up (pid $pid) guest ${GUEST_LISTEN} → host ${HOST_TARGET} (data probe OK)"
       return 0
     fi
-    kill -0 "$pid" 2>/dev/null || break
+    pid_signal -0 "$pid" 2>/dev/null || break
     sleep 1
   done
 
   echo "ensure[$vm]: ERROR tunnel failed to establish or pass data probe (see $(log_file "$vm"))" >&2
-  kill "$pid" 2>/dev/null || true
+  pid_signal "$pid" 2>/dev/null || true
   rm -f "$(pid_file "$vm")"
   exit 1
 }

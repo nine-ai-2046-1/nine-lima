@@ -331,12 +331,76 @@ else
   bad "virtiofs share parent exposes a host-sensitive path"
 fi
 
-HOST_PATH_CHECK=""
-for host_path in "$HOME/.ssh" "$HOME/.config" "$PWD"; do
-  printf -v quoted_path '%q' "$host_path"
-  HOST_PATH_CHECK+="[ ! -e $quoted_path ] && [ ! -L $quoted_path ] && "
-done
-if run "${HOST_PATH_CHECK}printf '%s\\n' host-sensitive-paths-absent" >/dev/null; then
+# NIN392-HOST-PATH-BEGIN
+# Host $PWD is not an existence check. The virtiofs mount parent, the
+# allowlisted ~/lima-shared share, /tmp, and any other guest path that only
+# shares the host CWD string do not expose host data (NIN-392 replay:
+# those CWDs failed while .ssh/.config traversal passed). Fail $PWD only
+# when that path is a host filesystem outside the single lima-shared mount.
+# Return 0 when PATH is unlisted host data, 1 otherwise.
+host_pwd_exposes_unlisted_host_data() {
+  local path="$1" shares share fstype target
+  [ -n "$path" ] || return 1
+  [ -e "$path" ] || return 1
+  shares="$(findmnt -rn -t virtiofs -o TARGET 2>/dev/null || true)"
+  while IFS= read -r share; do
+    [ -n "$share" ] || continue
+    case "$share" in
+      */lima-shared) ;;
+      *) continue ;;
+    esac
+    if [ "$path" = "$share" ] || [ "${path#"$share"/}" != "$path" ]; then
+      return 1
+    fi
+  done < <(printf '%s\n' "$shares")
+  fstype="$(findmnt -T "$path" -no FSTYPE 2>/dev/null || true)"
+  target="$(findmnt -T "$path" -no TARGET 2>/dev/null || true)"
+  case "$fstype" in
+    virtiofs|9p|cifs|smb3|nfs|nfs4|fuse.sshfs|sshfs|fuse.smbnetfs)
+      case "$target" in
+        */lima-shared) return 1 ;;
+      esac
+      return 0
+      ;;
+  esac
+  # findmnt could not classify an existing path. Fail closed: a missing
+  # fstype is not evidence that the path is guest-local.
+  [ -n "$fstype" ] || return 0
+  return 1
+}
+
+# Return 0 when host .ssh, host .config, and host PWD do not expose
+# unlisted host data. .ssh/.config stay strict (present or symlink fails).
+host_sensitive_paths_absent() {
+  local ssh_path="$1" config_path="$2" pwd_path="$3"
+  if [ -e "$ssh_path" ] || [ -L "$ssh_path" ]; then
+    return 1
+  fi
+  if [ -e "$config_path" ] || [ -L "$config_path" ]; then
+    return 1
+  fi
+  if host_pwd_exposes_unlisted_host_data "$pwd_path"; then
+    return 1
+  fi
+  return 0
+}
+
+# One-line guest script. limactl shell receives a single bash -lc argument,
+# so the function bodies travel as base64 rather than as raw newlines.
+host_sensitive_probe_script() {
+  local ssh_path="$1" config_path="$2" pwd_path="$3" body encoded
+  body="$(
+    declare -f host_pwd_exposes_unlisted_host_data
+    declare -f host_sensitive_paths_absent
+    printf 'host_sensitive_paths_absent %q %q %q && echo host-sensitive-paths-absent\n' \
+      "$ssh_path" "$config_path" "$pwd_path"
+  )"
+  encoded="$(printf '%s' "$body" | base64 | tr -d '\n')"
+  printf 'printf %%s %q | base64 -d | bash\n' "$encoded"
+}
+# NIN392-HOST-PATH-END
+
+if run "$(host_sensitive_probe_script "$HOME/.ssh" "$HOME/.config" "$PWD")" >/dev/null; then
   ok "host home SSH/config/project paths are not exposed in the guest"
 else
   bad "a known host-sensitive path is visible in the guest"
