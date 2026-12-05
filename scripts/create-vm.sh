@@ -431,9 +431,18 @@ fi
 # PRE-FINALIZE bootstrap: the only host-to-guest privilege path. It is
 # callable solely for a VM known not to exist at command start, rejects an
 # already-finalized guest, and disappears from runtime lifecycle use.
+#
+# Stdin contract: Tailscale pipes its auth key into this function. limactl
+# shell forwards stdin into the guest even when the remote command never
+# reads it (`test -e` included), so the finalized-state probe must not run
+# in the parent shell. Keep every probe inside the redirected subshell.
+# The payload limactl stays outside it and is the last command, so its
+# status is this function's status and it alone receives the pipe.
 new_vm_pre_finalize_sudo() {
   [ "$VM_EXISTS" = 0 ] || { echo "ERROR: privileged bootstrap rejected for an existing VM" >&2; return 1; }
-  if limactl shell "$VM_NAME" -- test -e /var/lib/nine-lima/runtime-finalized >/dev/null 2>&1; then
+  if (
+    limactl shell "$VM_NAME" -- test -e /var/lib/nine-lima/runtime-finalized >/dev/null 2>&1
+  ) </dev/null; then
     echo "ERROR: privileged bootstrap rejected because this VM is finalized" >&2
     return 1
   fi
@@ -445,6 +454,7 @@ new_vm_pre_finalize_sudo() {
 # under /run and invokes `tailscale up --auth-key=file:...`, so neither host
 # nor guest command arguments contain the bearer value. The helper removes
 # and overwrites the file on every exit, and reports auth failure loudly.
+# The pre-finalize probe above reads /dev/null, not this pipe.
 if [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
   echo "==> Tailscale authentication (auth key redacted)"
   if ! printf '%s' "$TAILSCALE_AUTH_KEY" \
