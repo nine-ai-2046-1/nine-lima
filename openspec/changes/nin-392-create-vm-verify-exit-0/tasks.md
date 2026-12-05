@@ -35,4 +35,5 @@
 
 ## 6. Open a PR, do not merge
 
-- [ ] 6.1 Commit and push from `main` `1e42db7`, open the PR, and return the PR URL to 指揮塔. Do not merge. Do not post to NIN-387. Do not include start-script secrets in the PR or Linear.
+- [x] 6.1 Commit and push from `main` `1e42db7`, open the PR, and return the PR URL to 指揮塔. Do not merge. Do not post to NIN-387. Do not include start-script secrets in the PR or Linear.
+  - Branch `cursor/nin-392-create-vm-verify-exit-0-3ba2` from `1e42db7`. PR: https://github.com/nine-ai-2046-1/nine-lima/pull/10. Not merged. No Linear post. Unit 5 (live Mac `vm-1`) is still open.
