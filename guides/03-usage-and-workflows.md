@@ -105,28 +105,47 @@ git clone https://github.com/user/repo.git
 | **cron (scheduler)** | `crontab -l` | `3.0pl1-209ubuntu1` | Ubuntu signed repos — installed + `systemctl enable --now` at build time, self-verified (NIN-278) |
 | **Tailscale** | `tailscale version` | current stable package | Tailscale official signed apt repo; daemon installed + enabled at build time (NIN-266) |
 
-## 五、 Tailscale auth and verification (NIN-266)
+## 五、 Tailscale auth and verification (NIN-266 / NIN-268)
 
 A VM without an auth key still has Tailscale installed and `tailscaled`
-active/enabled; `tailscale status --json` reports an unauthenticated backend.
-The generic `lima-cli verify-vm <name>` command checks command/service state and
-reports auth state, but deliberately does not require a tailnet account.
+active/enabled; `tailscale status --json` reports an unauthenticated backend
+(`NeedsLogin`). The generic `lima-cli verify-vm <name>` command checks
+command/service state and reports auth state without requiring a tailnet
+account.
 
-For the later **human-invoked real-key proof**, generate a fresh one-time key,
-then keep it out of argv/history by piping it on stdin:
+Because NIN-268 permanently revokes runtime `sudo` inside finalized VMs and
+NIN-272 intentionally keeps `tailscale set --operator` unset (so a compromised
+guest/agent cannot enable `tailscale funnel`/`serve`, `--ssh`, `--exit-node`,
+or `logout`), running `tailscale up` *inside* the guest fails with
+`Access denied`. Always authenticate Tailscale from the **Mac host**:
+
+### Option A: Interactive browser login on an existing finalized VM
+
+```bash
+lima-cli tailscale login <name>               # direct mode (or add --proxy 9999)
+# Open the printed https://login.tailscale.com/... AuthURL in your browser.
+# Pass --no-wait to print the URL and return immediately while the bounded
+# 10-minute login session remains active in the background.
+lima-cli tailscale status <name>
+```
+
+### Option B: Auth key via stdin/file (new OR existing finalized VM)
+
+For a fresh one-time key, keep it out of argv/history by piping it on stdin
+(works both at initial `create-vm` time and later on any finalized VM via a
+single-use 256-bit token-gated boot handoff):
 
 ```bash
 read -r -s -p 'Tailscale one-time auth key: ' TS_AUTH_KEY
-printf '%s' "$TS_AUTH_KEY" | lima-cli create-vm <name> --proxy 9999 \
-  --tailscale-auth-key-stdin
+printf '%s' "$TS_AUTH_KEY" | lima-cli tailscale auth-key <name> --stdin
+# (or during initial create: printf '%s' "$TS_AUTH_KEY" | lima-cli create-vm <name> --tailscale-auth-key-stdin)
 unset TS_AUTH_KEY
 printf '\n'
 
 lima-cli verify-vm <name>
-limactl shell <name> -- sudo systemctl is-active tailscaled
-limactl shell <name> -- sudo systemctl is-enabled tailscaled
-limactl shell <name> -- tailscale status
-limactl shell <name> -- tailscale ip -4
+lima-cli tailscale status <name>
+limactl shell <name> -- systemctl is-active tailscaled
+limactl shell <name> -- systemctl is-enabled tailscaled
 ```
 
 Expected after control-plane acceptance: service checks print `active` and

@@ -393,14 +393,30 @@ provision:
     permissions: '0700'
     content: |
       #!/bin/bash
-      # NIN-266: auth key arrives on stdin; never in SSH command arguments,
-      # logs, or persistent guest state. The path passed to Tailscale is only
-      # a root-only file under /run; `file:` makes the CLI read the secret.
+      # NIN-266 / NIN-268: auth key arrives on stdin; never in SSH command
+      # arguments, logs, or persistent guest state. Invoked either during
+      # NEW-VM pre-finalize bootstrap or via nine-lima-tailscale-handoff during
+      # Lima root provisioning (--boot-handoff before /run/lima-boot-done).
       set -euo pipefail
       umask 077
 
-      if [ -e /var/lib/nine-lima/runtime-finalized ]; then
-        echo "NIN-268: finalized VM refuses Tailscale key injection; recreate the VM or supply the key on its first create" >&2
+      [ "$(id -u)" -eq 0 ] || { echo "NIN-268: nine-lima-tailscale-auth requires root" >&2; exit 1; }
+      BOOT_HANDOFF=0
+      if [ "${1:-}" = "--boot-handoff" ]; then
+        BOOT_HANDOFF=1
+        shift
+      fi
+      if [ "$#" -ne 0 ]; then
+        echo "NIN-266: unexpected argument to nine-lima-tailscale-auth" >&2
+        exit 2
+      fi
+      if [ "$BOOT_HANDOFF" -eq 1 ]; then
+        if [ -e /run/lima-boot-done ]; then
+          echo "NIN-268: boot-handoff refused after /run/lima-boot-done" >&2
+          exit 1
+        fi
+      elif [ -e /var/lib/nine-lima/runtime-finalized ]; then
+        echo "NIN-268: finalized VM refuses runtime Tailscale key injection; run lima-cli tailscale auth-key on the host" >&2
         exit 1
       fi
 
@@ -435,11 +451,12 @@ provision:
       # consume a one-time key. The key is still destroyed by the trap.
       STATE="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))' 2>/dev/null || true)"
       if [ "$STATE" = "Running" ]; then
+        /usr/local/sbin/nine-lima-tailscale-no-public
         echo "NIN-266: Tailscale is already authenticated/running; supplied key discarded"
         exit 0
       fi
 
-      if ! tailscale up --auth-key="file:$KEY_FILE" --timeout=60s; then
+      if ! tailscale up --reset --auth-key="file:$KEY_FILE" --accept-routes=false --ssh=false --timeout=60s; then
         echo "NIN-266: Tailscale authentication failed (key redacted)" >&2
         exit 1
       fi
@@ -453,6 +470,159 @@ provision:
       # stored public endpoint is not allowed to resume after a keyed login.
       /usr/local/sbin/nine-lima-tailscale-no-public
       echo "NIN-266: Tailscale authenticated and running"
+
+  - mode: data
+    path: /usr/local/sbin/nine-lima-tailscale-handoff
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/usr/bin/env python3
+      """NIN-268: one-shot 256-bit token-gated Tailscale auth-key handoff.
+
+      Runs ONLY as root during Lima mode:system provisioning before
+      /run/lima-boot-done and nine-lima-runtime-finalizer. Listens on
+      /run/nine-lima-ts-handoff.sock (0666) for at most 45s, accepts only a
+      connection presenting the exact pre-shared random token matching
+      PARAM_NINE_LIMA_TS_HANDOFF_SHA256 via hmac.compare_digest, immediately
+      closes and unlinks the socket, invokes nine-lima-tailscale-auth
+      --boot-handoff, reports redacted RC over the accepted stream, and exits 0
+      so provisioning always completes finalization cleanly.
+      """
+      import glob
+      import hashlib
+      import hmac
+      import os
+      import re
+      import socket
+      import subprocess
+      import sys
+      import time
+
+      SOCK_PATH = "/run/nine-lima-ts-handoff.sock"
+      WINDOW_SECONDS = 45.0
+      KEY_RE = re.compile(rb"^[A-Za-z0-9._-]{1,4096}$")
+
+      def cleanup_files() -> None:
+          for pattern in (SOCK_PATH, "/run/nine-lima-ts-*", "/run/nine-lima-tailscale-key.*"):
+              for path in glob.glob(pattern):
+                  try:
+                      os.unlink(path)
+                  except OSError:
+                      pass
+
+      def main() -> int:
+          if os.geteuid() != 0:
+              sys.stderr.write("NIN-268: nine-lima-tailscale-handoff requires root\n")
+              return 1
+          if os.path.exists("/run/lima-boot-done"):
+              sys.stderr.write("NIN-268: nine-lima-tailscale-handoff refused after boot completion\n")
+              return 1
+          expected_sha = os.environ.get("PARAM_NINE_LIMA_TS_HANDOFF_SHA256", "").strip().lower()
+          if len(expected_sha) != 64 or any(c not in "0123456789abcdef" for c in expected_sha):
+              sys.stderr.write("NIN-268: invalid or missing PARAM_NINE_LIMA_TS_HANDOFF_SHA256\n")
+              return 0
+
+          srv = None
+          try:
+              cleanup_files()
+              srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              srv.bind(SOCK_PATH)
+              os.chmod(SOCK_PATH, 0o666)
+              srv.listen(8)
+              deadline = time.monotonic() + WINDOW_SECONDS
+
+              while True:
+                  remaining = deadline - time.monotonic()
+                  if remaining <= 0:
+                      sys.stderr.write("NIN-266: Tailscale key handoff timed out after 45s without valid host token\n")
+                      return 0
+                  srv.settimeout(remaining)
+                  try:
+                      conn, _ = srv.accept()
+                  except socket.timeout:
+                      sys.stderr.write("NIN-266: Tailscale key handoff timed out after 45s without valid host token\n")
+                      return 0
+
+                  matched = False
+                  try:
+                      conn.settimeout(min(5.0, max(0.2, deadline - time.monotonic())))
+                      buf = bytearray()
+                      while len(buf) < 8192:
+                          try:
+                              chunk = conn.recv(4096)
+                          except socket.timeout:
+                              break
+                          if not chunk:
+                              break
+                          buf.extend(chunk)
+                          if buf.count(b"\n") >= 2:
+                              break
+                      parts = bytes(buf).split(b"\n", 2)
+                      if len(parts) < 2:
+                          continue
+                      token_bytes = parts[0].rstrip(b"\r")
+                      key_bytes = parts[1].rstrip(b"\r")
+                      actual_sha = hashlib.sha256(token_bytes).hexdigest()
+                      if not hmac.compare_digest(actual_sha, expected_sha):
+                          continue
+
+                      matched = True
+                      # Immediately close & unlink the listening socket before running tailscale up.
+                      try:
+                          srv.close()
+                      finally:
+                          srv = None
+                          try:
+                              os.unlink(SOCK_PATH)
+                          except OSError:
+                              pass
+
+                      if not KEY_RE.fullmatch(key_bytes):
+                          try:
+                              conn.sendall(b"ACK\nRC=2\nSTATUS=invalid_key\n")
+                          except OSError:
+                              pass
+                          sys.stderr.write("NIN-266: Tailscale handoff rejected malformed key (redacted)\n")
+                          return 0
+
+                      try:
+                          conn.sendall(b"ACK\n")
+                      except OSError:
+                          pass
+
+                      proc = subprocess.run(
+                          ["/usr/local/sbin/nine-lima-tailscale-auth", "--boot-handoff"],
+                          input=key_bytes,
+                          check=False,
+                      )
+                      key_bytes = b""
+                      buf[:] = b"\x00" * len(buf)
+                      status = "ok" if proc.returncode == 0 else "auth_failed"
+                      try:
+                          conn.sendall(f"RC={proc.returncode}\nSTATUS={status}\n".encode("ascii"))
+                      except OSError:
+                          pass
+                      sys.stdout.write(f"NIN-266: boot Tailscale auth-key handoff finished (rc={proc.returncode}, status={status})\n")
+                      sys.stdout.flush()
+                      return 0
+                  finally:
+                      try:
+                          conn.close()
+                      except OSError:
+                          pass
+                      if matched:
+                          break
+          finally:
+              if srv is not None:
+                  try:
+                      srv.close()
+                  except OSError:
+                      pass
+              cleanup_files()
+          return 0
+
+      if __name__ == "__main__":
+          sys.exit(main())
 
   # --- Stage B.6: data — OpenCode managed service and tailnet access gateway ---
   # NIN-275: OpenCode v2 fixes the HTTP Basic username to "opencode". Keep
@@ -1177,9 +1347,13 @@ provision:
       Description=Nine Lima last-stage runtime privilege finalizer
       # NIN-374: cloud-final is ordered after multi-user.target. Pulling this
       # unit from multi-user.target made systemd delete the boot job (ordering
-      # cycle), so sudoers survived every reboot. Pull it from cloud-final
-      # instead, and keep the After edge so it runs once provisioning is done.
-      After=cloud-final.service
+      # cycle), so sudoers survived or cloud-final was skipped on reboot. Pull
+      # from cloud-final/cloud-init with DefaultDependencies=no so the boot DAG
+      # is strictly acyclic across reboots.
+      DefaultDependencies=no
+      After=local-fs.target multi-user.target cloud-final.service
+      Conflicts=shutdown.target
+      Before=shutdown.target
       ConditionPathExists=/var/lib/nine-lima/runtime-finalization-requested
 
       [Service]
@@ -1188,7 +1362,7 @@ provision:
       RemainAfterExit=yes
 
       [Install]
-      WantedBy=cloud-final.service
+      WantedBy=cloud-final.service cloud-init.target
 
   # --- Stage C: system — converge, install, verify, then finalize ------------
   - mode: system
@@ -1442,6 +1616,9 @@ provision:
       command -v tailscaled
       systemctl is-active tailscaled
       systemctl is-enabled tailscaled
+      # NIN-268 / NIN-272: never allow an unprivileged guest operator, Tailscale
+      # SSH server, or route acceptance to persist across boots.
+      tailscale set --operator="" --ssh=false --accept-routes=false
 
       # --- NIN-270/271/272: peer + LAN + public ingress firewall ---------------
       # nftables is installed above. The dedicated table preserves established
@@ -1674,9 +1851,58 @@ provision:
         echo "NIN-269 note: reboot required after build-time full-upgrade; no automatic reboot (D-004/D-010)" >&2
       fi
 
+      # --- NIN-266 / NIN-268: host-controlled one-shot Tailscale boot actions ---
+      # Triggered exclusively via non-secret transient cidata params removed from
+      # instance lima.yaml immediately after limactl start. Never leaves any
+      # runtime root socket/helper or guest --operator grant after Ready.
+      TS_BOOT_ACTION="${PARAM_NINE_LIMA_TS_ACTION:-}"
+      : "${PARAM_NINE_LIMA_TS_HANDOFF_SHA256:-}"
+      case "$TS_BOOT_ACTION" in
+        "")
+          ;;
+        login)
+          TS_CUR_STATE="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))' 2>/dev/null || echo unknown)"
+          if [ "$TS_CUR_STATE" = "Running" ]; then
+            /usr/local/sbin/nine-lima-tailscale-no-public
+            echo "NIN-266: Tailscale already Running; interactive login session not needed"
+          else
+            systemctl stop nine-lima-tailscale-login.service >/dev/null 2>&1 || true
+            systemctl reset-failed nine-lima-tailscale-login.service >/dev/null 2>&1 || true
+            systemd-run --unit=nine-lima-tailscale-login \
+              --description="Nine Lima one-shot Tailscale interactive login" \
+              --property=Type=exec \
+              --property=RuntimeMaxSec=630 \
+              --collect \
+              /bin/bash -c 'if tailscale up --reset --accept-routes=false --ssh=false --qr=false --timeout=10m; then /usr/local/sbin/nine-lima-tailscale-no-public || true; fi'
+            TS_URL_READY=0
+            for _ in $(seq 1 60); do
+              if tailscale status --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("BackendState")=="Running" or str(d.get("AuthURL","")).startswith("https://") else 1)' 2>/dev/null; then
+                TS_URL_READY=1
+                break
+              fi
+              sleep 0.5
+            done
+            if [ "$TS_URL_READY" -eq 1 ]; then
+              echo "NIN-266: Tailscale interactive AuthURL ready in tailscaled"
+            else
+              echo "NIN-266: warning — AuthURL not yet populated after 30s; host caller will inspect status" >&2
+            fi
+          fi
+          ;;
+        auth-key)
+          /usr/local/sbin/nine-lima-tailscale-handoff
+          ;;
+        *)
+          echo "NIN-266: unknown PARAM_NINE_LIMA_TS_ACTION '$TS_BOOT_ACTION'" >&2
+          exit 1
+          ;;
+      esac
+
       # Verification evidence is refreshed before the finalizer on every root
       # provision. The marker makes a prior finalized VM one-way: once set by
       # the NEW-VM host bootstrap, future root starts re-finalize at the end.
+      rm -f /etc/systemd/system/multi-user.target.wants/nine-lima-runtime-finalizer.service
+      systemctl daemon-reload
       systemctl enable nine-lima-runtime-finalizer.service
       /usr/local/sbin/nine-lima-build-evidence
       if [ -e /var/lib/nine-lima/runtime-finalized ] \

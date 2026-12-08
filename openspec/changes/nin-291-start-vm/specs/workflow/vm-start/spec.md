@@ -4,13 +4,7 @@
 
 ### Requirement: `start-vm` starts an existing named VM without the user invoking limactl
 
-The system SHALL provide a user-facing command
-`lima-cli start-vm <name> [--proxy PORT]` that performs the equivalent of
-`limactl start <name>` plus the nine-lima start steps (marker write →
-`proxy.sh ensure` → guest converge re-run → `proxy.sh sync-env`), so the
-user never types or remembers `limactl`. If the named VM does not exist,
-the command SHALL fail with a clear error pointing at `create-vm <name>`
-and MUST NOT create a VM (start ≠ create).
+The system SHALL provide `lima-cli start-vm <name> [--proxy PORT]` (plus optional `--tailscale-auth-key-stdin|--tailscale-auth-key-file PATH`) wrapping `limactl start` and nine-lima convergence (marker, `proxy.sh ensure`, guest converge, `proxy.sh sync-env`) so the user never invokes `limactl`. Missing VMs SHALL fail with a `create-vm` hint and MUST NOT create a VM.
 
 #### Scenario: existing stopped VM starts via start-vm
 

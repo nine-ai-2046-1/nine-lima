@@ -263,6 +263,20 @@ for name in $NAMES; do
     hint "re-run: lima-cli start-vm ${name}${MPORT:+ --proxy ${MPORT}} (synchronizes instance portForwards + provision)"
   fi
 
+  # -- param: ensure no transient NINE_LIMA_* boot params remain in lima.yaml --
+  LEFTOVER_PARAMS="$(ruby -ryaml -e '
+    d = YAML.load_file(ARGV[0]) || {}
+    p = d["param"]
+    if p.is_a?(Hash)
+      ks = p.keys.select { |k| k.to_s.start_with?("NINE_LIMA_") }
+      puts ks.join(",") unless ks.empty?
+    end
+  ' "$IY" 2>/dev/null || true)"
+  if [ -n "$LEFTOVER_PARAMS" ]; then
+    drift "$name: transient boot param(s) still present in lima.yaml: ${LEFTOVER_PARAMS}"
+    hint "re-run: lima-cli start-vm ${name}${MPORT:+ --proxy ${MPORT}} (cleans transient boot params)"
+  fi
+
   if [ "$DRIFT" -eq "$BEFORE" ]; then
     ok "$name: consistent — hostLoopback/propagateProxyEnv/vmType/mounts/portForwards match template"
   fi

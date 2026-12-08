@@ -9,4 +9,5 @@
 - [x] Validate scripts and OpenSpec artifacts.
 - [x] Prove normal verification and the exact zero-failure attack matrix on a fresh VM.
 - [x] Prove enforcement survives reboot, clean the disposable VM, and restore shared state.
+- [x] Add unprivileged Tailscale daemon mutation denial checks (`OperatorUser` unset, `tailscale up/down/set/funnel/serve/logout` denied, no runtime handoff socket) to `scripts/compromise-guest.sh`.
 - [x] Post [SUCCESS], move NIN-267 to ReadyForReview, commit and push; do not archive.
