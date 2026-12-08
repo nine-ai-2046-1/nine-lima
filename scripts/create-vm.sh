@@ -156,35 +156,15 @@ fi
 
 # NIN-266: read and validate the bearer secret before any side effect. The
 # allowed alphabet is deliberately conservative; control characters,
-# whitespace, newlines and NUL bytes fail without echoing the value.
-read_auth_key() {
-  local fd="$1" rc
-  set +e
-  IFS= read -r -d '' TAILSCALE_AUTH_KEY < "$fd"
-  rc=$?
-  set -e
-  if [ "$rc" -ne 1 ]; then
-    echo "ERROR: Tailscale auth key contains a NUL byte or could not be read" >&2
-    exit 1
-  fi
-}
+# whitespace, embedded newlines and NUL bytes fail without echoing the value.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+export PATH="$HOME/.local/bin:$PATH"
+# shellcheck source=scripts/tailscale-handoff-lib.sh
+. "$SCRIPT_DIR/tailscale-handoff-lib.sh"
+
 if [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
-  case "$TAILSCALE_AUTH_SOURCE" in
-    argument) ;;
-    stdin) read_auth_key /dev/stdin ;;
-    *)
-      if [ ! -f "$TAILSCALE_AUTH_SOURCE" ] || [ ! -r "$TAILSCALE_AUTH_SOURCE" ]; then
-        echo "ERROR: Tailscale auth-key file is missing or unreadable" >&2
-        exit 1
-      fi
-      read_auth_key "$TAILSCALE_AUTH_SOURCE"
-      ;;
-  esac
-  if [ -z "$TAILSCALE_AUTH_KEY" ] || [ "${#TAILSCALE_AUTH_KEY}" -gt 4096 ] \
-    || ! [[ "$TAILSCALE_AUTH_KEY" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "ERROR: invalid Tailscale auth key (expected nonempty [A-Za-z0-9._-], max 4096; value redacted)" >&2
-    exit 1
-  fi
+  ts_read_and_validate_auth_key "$TAILSCALE_AUTH_SOURCE" || exit 1
 fi
 
 # limactl --memory/--disk 收 GiB 數字（--memory2 =2GiB，lima.yaml 寫
@@ -221,12 +201,10 @@ if [ -n "$DISK" ]; then
   fi
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(dirname "$SCRIPT_DIR")"
-export PATH="$HOME/.local/bin:$PATH"
-
 # 1) limactl 必須存在
 if ! command -v limactl >/dev/null 2>&1; then
+  TAILSCALE_AUTH_KEY=""; OPENCODE_PASSWORD=""
+  unset TAILSCALE_AUTH_KEY OPENCODE_PASSWORD
   echo "❌ 咪有 limactl — 先跑: $SCRIPT_DIR/install-lima.sh"
   exit 1
 fi
@@ -237,14 +215,20 @@ if limactl list --format '{{.Name}}' 2>/dev/null | awk -v n="$VM_NAME" '$1==n {f
   VM_EXISTS=1
   VM_STATUS="$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk -v n="$VM_NAME" '$1==n {print $2; exit}')"
 fi
-if [ "$VM_EXISTS" = 1 ] && [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
-  echo "ERROR: --tailscale-auth-key-* is permitted only while creating a NEW VM before finalization" >&2
-  echo "  Recreate the VM, or supply the key during its first create; finalized VMs cannot accept it" >&2
-  exit 1
-fi
 if [ "$VM_EXISTS" = 1 ] && [ -n "$GUEST_USER_OVERRIDE" ]; then
+  TAILSCALE_AUTH_KEY=""; OPENCODE_PASSWORD=""
+  unset TAILSCALE_AUTH_KEY OPENCODE_PASSWORD
   echo "ERROR: NINE_LIMA_GUEST_USER is permitted only when creating a NEW VM" >&2
   exit 1
+fi
+if [ "$VM_EXISTS" = 1 ] && [ "$VM_STATUS" = Running ]; then
+  if ! limactl shell "$VM_NAME" -- sh -c 'test -r /var/lib/nine-lima/runtime-finalized || test -r /var/lib/nine-lima/runtime-finalization-requested' >/dev/null 2>&1; then
+    TAILSCALE_AUTH_KEY=""; OPENCODE_PASSWORD=""
+    unset TAILSCALE_AUTH_KEY OPENCODE_PASSWORD
+    echo "ERROR: '$VM_NAME' is a legacy unfinalized VM; runtime root convergence is forbidden" >&2
+    echo "  recreate it so NIN-268 finalization can run before Ready" >&2
+    exit 1
+  fi
 fi
 
 # 2) 目錄 + 安裝模板（若現有模板有改動會先備份；templates/hardened.yaml 已無占位符）
@@ -294,9 +278,43 @@ if [ -f "$INSTANCE_YAML" ]; then
     template = YAML.load_file(template_path)
     instance["provision"] = template["provision"]
     instance["portForwards"] = template["portForwards"]
+    if instance["param"].is_a?(Hash)
+      instance["param"].delete_if { |k, _| k.to_s.start_with?("NINE_LIMA_") }
+      instance.delete("param") if instance["param"].empty?
+    end
     File.write(instance_path, "# HARDENED Lima template (resolved instance)\n" + YAML.dump(instance))
   ' "$INSTANCE_YAML" "$TEMPLATE_DST"
   limactl template validate "$INSTANCE_YAML"
+fi
+
+ENSURE_PID=""
+TS_FEEDER_PID=""
+TS_HOST_TMPDIR=""
+TS_RESULT_FILE=""
+cleanup_create_vm() {
+  if [ -n "$ENSURE_PID" ] && kill -0 "$ENSURE_PID" 2>/dev/null; then
+    kill -TERM "$ENSURE_PID" 2>/dev/null || true
+    wait "$ENSURE_PID" 2>/dev/null || true
+  fi
+  if [ -n "$TS_FEEDER_PID" ] && kill -0 "$TS_FEEDER_PID" 2>/dev/null; then
+    kill -TERM "$TS_FEEDER_PID" 2>/dev/null || true
+    wait "$TS_FEEDER_PID" 2>/dev/null || true
+  fi
+  ts_clean_instance_boot_params "$INSTANCE_YAML"
+  if [ -n "$TS_HOST_TMPDIR" ] && [ -d "$TS_HOST_TMPDIR" ]; then
+    rm -rf "$TS_HOST_TMPDIR"
+  fi
+}
+trap cleanup_create_vm EXIT INT TERM HUP
+
+if [ "$VM_EXISTS" = 1 ] && [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
+  echo "==> configuring one-shot 256-bit token-gated Tailscale auth-key handoff (key redacted)"
+  ts_generate_handoff_token
+  ts_set_instance_boot_params "$INSTANCE_YAML" "auth-key" "$TS_HANDOFF_SHA256"
+  umask 077
+  TS_HOST_TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/nine-lima-ts.XXXXXX")"
+  TS_RESULT_FILE="$TS_HOST_TMPDIR/result"
+  ts_start_handoff_feeder "$VM_NAME" "$$" "$TS_RESULT_FILE"
 fi
 
 # 2.6) NIN-273: background ensure --wait —— 等 sshd 一出就即刻建 relay+tunnel，
@@ -304,7 +322,6 @@ fi
 #      marker=absent 時佢即刻退出（no-op）。
 bash "$PROXY_SH" ensure --wait "$VM_NAME" &
 ENSURE_PID=$!
-trap 'kill "$ENSURE_PID" 2>/dev/null || true; wait "$ENSURE_PID" 2>/dev/null || true' EXIT
 
 wait_for_provision_completion() {
   local vm="$1" tries=240
@@ -376,6 +393,7 @@ if printf '%s\n' "$EXISTS" | grep -qx "$VM_NAME"; then
     echo "==> Lima's 10-minute monitor timed out; awaiting actual provisioning completion"
     wait_for_provision_completion "$VM_NAME"
   fi
+  ts_clean_instance_boot_params "$INSTANCE_YAML"
 else
   echo "==> 建立加固 VM: $VM_NAME"
   CMD=(limactl start "template:hardened" "--name=$VM_NAME" --yes --timeout 30m)
@@ -412,7 +430,7 @@ else
     exit 1
   fi
 fi
-trap - EXIT
+ENSURE_PID=""
 
 # 3.6) NIN-273: foreground ensure（幂等 re-check；雙保險）
 bash "$PROXY_SH" ensure "$VM_NAME"
@@ -449,20 +467,21 @@ new_vm_pre_finalize_sudo() {
   limactl shell "$VM_NAME" -- sudo -n "$@"
 }
 
-# 3.8) NIN-266: hand the auth key to the guest over stdin. The remote
-# command contains no secret; the root-only guest helper stores it briefly
-# under /run and invokes `tailscale up --auth-key=file:...`, so neither host
-# nor guest command arguments contain the bearer value. The helper removes
-# and overwrites the file on every exit, and reports auth failure loudly.
-# The pre-finalize probe above reads /dev/null, not this pipe.
-if [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
+# 3.8) NIN-266: on a NEW VM (pre-finalization), hand the auth key to the guest
+# over stdin. The pre-finalize probe above reads /dev/null, not this pipe.
+# On an existing finalized VM, the 256-bit token-gated one-shot handoff
+# already delivered the key during root boot provisioning above and is
+# verified after post-boot verification completes below.
+if [ "$VM_EXISTS" = 0 ] && [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
   echo "==> Tailscale authentication (auth key redacted)"
   if ! printf '%s' "$TAILSCALE_AUTH_KEY" \
     | new_vm_pre_finalize_sudo /bin/bash -lc 'exec /usr/local/sbin/nine-lima-tailscale-auth'; then
+    TAILSCALE_AUTH_KEY=""
     unset TAILSCALE_AUTH_KEY
     echo "ERROR: Tailscale authentication failed; no authenticated success was claimed (key redacted)" >&2
     exit 1
   fi
+  TAILSCALE_AUTH_KEY=""
   unset TAILSCALE_AUTH_KEY
 fi
 
@@ -504,6 +523,11 @@ else
   echo "==> existing finalized VM: root provision and finalizer already completed during start"
 fi
 "$SCRIPT_DIR/verify-vm.sh" "$VM_NAME"
+
+if [ "$VM_EXISTS" = 1 ] && [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
+  ts_verify_handoff_outcome "$VM_NAME" "$TS_FEEDER_PID" "$TS_RESULT_FILE"
+  TS_FEEDER_PID=""
+fi
 
 printf '\n🎉 VM Ready for user: %s (runtime finalized)\n' "$VM_NAME"
 printf '   進入 VM: export PATH="$HOME/.local/bin:$PATH" && limactl shell %s\n' "$VM_NAME"

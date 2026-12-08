@@ -12,11 +12,11 @@ Privileged package, service, proxy, firewall, freshness, and configuration work 
 - **THEN** host tooling stops the VM and runs Lima root provisioning before declaring it ready again
 - **AND** no runtime root helper, socket, capability, or setuid bridge is used
 
-#### Scenario: Existing VM key request
+#### Scenario: Existing finalized VM Tailscale authentication
 
-- **WHEN** a Tailscale auth key is supplied for an existing VM name
-- **THEN** the command fails before marker, template, or VM mutation
-- **AND** it instructs the operator to recreate or supply the key during first create
+- **WHEN** interactive Tailscale login (`lima-cli tailscale login`) or a Tailscale auth key (`lima-cli tailscale auth-key` / `start-vm` / `create-vm`) is requested for an existing finalized VM
+- **THEN** host tooling stops the VM, performs the action strictly inside Lima root provisioning (using a single-use 256-bit token SHA-256 handoff for auth keys), strips transient boot params from `lima.yaml` right after `limactl start`, and re-runs the runtime finalizer before Ready
+- **AND** no runtime root socket, helper, `sudo` rule, or `tailscale set --operator` grant remains after Ready
 
 ### Requirement: Last-stage one-way runtime finalization
 

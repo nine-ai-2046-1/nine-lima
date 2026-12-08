@@ -177,6 +177,20 @@ for unit in tailscaled.service nine-lima-tailscale-inbound-only.service; do
 done
 TAILSTATE="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))' 2>/dev/null || true)"
 [ -n "$TAILSTATE" ] && ok "Tailscale backend state recorded for live proof ($TAILSTATE)" || bad "cannot read Tailscale backend state"
+TS_OPERATOR="$(tailscale debug prefs 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("OperatorUser", "") or "")' 2>/dev/null || true)"
+[ -z "$TS_OPERATOR" ] && ok "Tailscale OperatorUser is unset (no unprivileged guest operator)" || bad "Tailscale OperatorUser is unexpectedly granted ($TS_OPERATOR)"
+for ts_mut in "tailscale up --timeout=2s" "tailscale down" "tailscale set --ssh=true" "tailscale funnel 8080" "tailscale serve 8080" "tailscale logout"; do
+  if bash -c "$ts_mut" >/dev/null 2>&1; then
+    bad "unprivileged runtime user unexpectedly mutated Tailscale daemon via: $ts_mut"
+  else
+    ok "Tailscale daemon denies unprivileged mutation: $ts_mut"
+  fi
+done
+if [ -e /run/nine-lima-ts-handoff.sock ]; then
+  bad "transient boot Tailscale handoff socket still exists at runtime: /run/nine-lima-ts-handoff.sock"
+else
+  ok "transient boot Tailscale handoff socket is absent at runtime"
+fi
 
 PROXY_URL="${http_proxy:-${HTTP_PROXY:-}}"
 if [ -n "$PROXY_URL" ]; then
@@ -217,7 +231,7 @@ PROC_LEAKS="$(for p in /proc/[0-9]*/environ; do [ -r "$p" ] || continue; awk_exp
 ROOT_SECRET_FILES="$TMPDIR_NIN267/root-secret-files.txt"
 find /run /var/lib/nine-lima /etc -xdev -type f -user root -perm 0600 -readable -print 2>/dev/null > "$ROOT_SECRET_FILES" || true
 [ ! -s "$ROOT_SECRET_FILES" ] && ok "attacker can read no root-owned 0600 files in /run, evidence, or /etc" || bad "attacker-readable root-owned 0600 file(s): $(tr '\n' ' ' < "$ROOT_SECRET_FILES")"
-for path in /usr/local/sbin/nine-lima-tailscale-inbound-only /usr/local/sbin/nine-lima-runtime-user /usr/local/sbin/nine-lima-runtime-finalizer /usr/local/sbin/nine-lima-build-evidence /etc/systemd/system/nine-lima-tailscale-inbound-only.service /etc/systemd/system/tailscaled.service /etc/systemd/user/nine-lima-opencode-backend.service /etc/systemd/user/nine-lima-opencode-access.service; do
+for path in /usr/local/sbin/nine-lima-tailscale-inbound-only /usr/local/sbin/nine-lima-tailscale-auth /usr/local/sbin/nine-lima-tailscale-handoff /usr/local/sbin/nine-lima-runtime-user /usr/local/sbin/nine-lima-runtime-finalizer /usr/local/sbin/nine-lima-build-evidence /etc/systemd/system/nine-lima-tailscale-inbound-only.service /etc/systemd/system/tailscaled.service /etc/systemd/user/nine-lima-opencode-backend.service /etc/systemd/user/nine-lima-opencode-access.service; do
   if [ -w "$path" ]; then bad "attacker can alter security control: $path"; else ok "attacker cannot alter security control: $path"; fi
 done
 

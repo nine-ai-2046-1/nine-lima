@@ -43,7 +43,7 @@ A VM lacking finalization evidence is a legacy image. Verification fails clearly
 
 ## Tailscale secret boundary
 
-A Tailscale key is accepted by create-vm only when the VM name did not exist before command execution. The key remains stdin/file-only and enters the existing root-only helper under `/run`. The guest helper also refuses a finalized VM. Existing finalized VMs must be recreated or supplied the key on first create; a key is neither logged nor copied into evidence.
+On a brand-new VM (`VM_EXISTS=0`), `create-vm` streams the Tailscale auth key over stdin before finalization to `/usr/local/sbin/nine-lima-tailscale-auth`. On an existing finalized VM, `lima-cli tailscale auth-key`, `start-vm`, and `create-vm` reboot into Lima root provisioning using a single-use 256-bit random token whose `SHA256(token)` alone is placed transiently in `lima.yaml` (and stripped immediately after `limactl start`). During `mode: system` (before `/run/lima-boot-done` and finalization), `/usr/local/sbin/nine-lima-tailscale-handoff` opens `/run/nine-lima-ts-handoff.sock` for at most 45s, verifies `hmac.compare_digest(sha256(token), expected)`, immediately closes and unlinks the socket, invokes `nine-lima-tailscale-auth --boot-handoff`, and always proceeds to `nine-lima-build-evidence` and `nine-lima-runtime-finalizer`. Interactive login (`lima-cli tailscale login`) similarly uses a one-shot non-secret `NINE_LIMA_TS_ACTION=login` boot param to launch a bounded 10m root transient unit without ever granting `--operator` or runtime `sudo` inside the guest.
 
 ## Trade-offs
 

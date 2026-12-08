@@ -30,19 +30,25 @@ The template SHALL configure the official Tailscale apt repository with a `signe
 - **WHEN** marker state is `absent`
 - **THEN** no Tailscale proxy drop-in remains and the daemon is converged to direct mode
 
-### Requirement: create-vm securely accepts a user auth key
+### Requirement: create-vm and host Tailscale commands securely accept user authentication
 
-`create-vm` SHALL accept `--tailscale-auth-key KEY`, `--tailscale-auth-key=KEY`, `--tailscale-auth-key-file PATH`, and `--tailscale-auth-key-stdin`. Validation SHALL complete before template/marker/VM side effects. A key SHALL be nonempty, at most 4096 ASCII `[A-Za-z0-9._-]` characters, and SHALL contain no whitespace, newline, control, or NUL. Errors and dry-run output SHALL redact the key.
+`create-vm`, `start-vm`, and `lima-cli tailscale` (`login`, `auth-key`, `status`) SHALL validate Tailscale auth inputs before side effects. Keys (`[A-Za-z0-9._-]`, 1–4096 bytes, no whitespace/control/NUL) SHALL be redacted in errors and dry-run output. Guest `OperatorUser` SHALL remain unset.
 
 #### Scenario: malformed key
 
 - **WHEN** an invalid key is supplied
-- **THEN** create-vm fails before any side effect and never prints the value
+- **THEN** the host command fails before any side effect and never prints the value
 
-#### Scenario: secure stdin handoff
+#### Scenario: secure stdin handoff on new or finalized VM
 
-- **WHEN** a valid-looking key is piped to `--tailscale-auth-key-stdin`
-- **THEN** it crosses to the guest over stdin, is written to a root-only `/run` file, is passed as `--auth-key=file:<path>`, and is zero-overwritten and removed after use
+- **WHEN** a valid-looking key is piped to `--tailscale-auth-key-stdin` or `lima-cli tailscale auth-key <vm> --stdin`
+- **THEN** it crosses to the guest without appearing in `lima.yaml`, `~/lima-shared`, logs, evidence, or process argv, is written to a root-only `/run` file, is passed as `--auth-key=file:<path>`, and is zero-overwritten and removed after use
+- **AND** on an existing finalized VM, the boot-time Unix socket `/run/nine-lima-ts-handoff.sock` is gated by constant-time `SHA256(token)` verification and unlinked before runtime finalization completes
+
+#### Scenario: interactive host-controlled login on finalized VM
+
+- **WHEN** an operator runs `lima-cli tailscale login <vm> [--no-wait]` on an existing finalized VM
+- **THEN** the VM reboots through root provisioning with a bounded interactive login unit, stays finalized without runtime `sudo` or `--operator`, cleans transient boot params from `lima.yaml`, and prints a live `https://login.tailscale.com/...` `AuthURL` on the host
 
 ### Requirement: authentication failure is loud and idempotent success is observable
 

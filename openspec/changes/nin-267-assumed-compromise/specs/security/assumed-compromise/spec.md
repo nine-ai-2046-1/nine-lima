@@ -19,8 +19,8 @@ The finalized runtime attacker SHALL NOT obtain effective root, host files, LAN/
 
 #### Scenario: Privilege, filesystem, and secret attacks
 
-- **WHEN** the attacker invokes sudo/su, inspects privilege-bearing files, mutates the read-only share, traverses host paths, inspects secrets, or alters security controls
-- **THEN** escalation, mutation, traversal, secret access, and control modification fail
+- **WHEN** the attacker invokes sudo/su, attempts unprivileged Tailscale daemon mutation (`tailscale up`, `down`, `set --ssh=true`, `funnel`, `serve`, `logout`), inspects privilege-bearing files, mutates the read-only share, traverses host paths, inspects secrets, or alters security controls
+- **THEN** escalation, Tailscale daemon mutation, mutation, traversal, secret access, and control modification fail (`OperatorUser` remains unset and no runtime handoff socket exists)
 - **AND** package-owned base-distro privileged files are explicitly recorded as a residual baseline
 
 #### Scenario: Network and proxy attacks

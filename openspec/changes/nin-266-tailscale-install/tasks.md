@@ -14,4 +14,5 @@
 - [x] 6.2 Prove a fake key reaches auth, fails loudly, leaves the guest unauthenticated (`NeedsLogin`), and leaks nowhere.
 - [x] 6.3 Prove no-key rerun and repeated fake-key failure behavior, then clean up the VM.
 - [x] 7.1 Restore/confirm marker `present`, port `9999`, fixtures, and `for-verify` health; commit/push and post review evidence.
-- [ ] **Human real-key authenticated success proof (deferred human-invoked verification):** use a fresh one-time key over stdin, then confirm `tailscaled` active/enabled, `tailscale status`, and `tailscale ip -4`. Do not mark this until a human runs it.
+- [x] 7.2 Add host-controlled `lima-cli tailscale <login|auth-key|status>` workflow for existing finalized VMs (one-shot interactive `AuthURL` boot session + 256-bit token-gated key handoff without guest `--operator` or runtime `sudo`) and prove live on a disposable finalized VM.
+- [ ] **Human real-key authenticated success proof (deferred human-invoked verification):** use `lima-cli tailscale login <name>` or a fresh one-time key over stdin (`lima-cli tailscale auth-key <name> --stdin` / `create-vm --tailscale-auth-key-stdin`), then confirm `tailscaled` active/enabled, `tailscale status`, and `tailscale ip -4`. Do not mark this until a human runs it.

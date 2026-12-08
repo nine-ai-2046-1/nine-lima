@@ -189,6 +189,7 @@ check_cmd cron-daemon 'systemctl is-active cron | grep -qx active && systemctl i
 check_cmd tailscale 'tailscale version | head -n1'
 check_cmd tailscaled-daemon 'systemctl is-active tailscaled | grep -qx active && systemctl is-enabled tailscaled | grep -qx enabled && echo "tailscaled active+enabled"'
 check_cmd tailscale-auth-state 'out="$(tailscale status --json 2>/dev/null || true)"; state="$(printf "%s" "$out" | python3 -c '\''import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))'\'' 2>/dev/null)" || exit 1; [ -n "$state" ] && printf "%s\n" "${state} (authentication is intentionally not required by generic verification)"'
+check_cmd tailscale-root-locked 'op="$(tailscale debug prefs 2>/dev/null | python3 -c '\''import json,sys; print(json.load(sys.stdin).get("OperatorUser", "") or "")'\'' 2>/dev/null)" || exit 1; [ -z "$op" ] && [ ! -e /run/nine-lima-ts-handoff.sock ] && echo "OperatorUser unset; no runtime handoff socket"'
 # NIN-270: this directional policy is deterministic and MUST be active before
 # authentication. These checks are read-only; NeedsLogin remains accepted.
 check_cmd nftables 'nft --version'

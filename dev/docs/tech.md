@@ -23,10 +23,11 @@ installs the toolchain, and verifies the result.
 | Path | Role |
 |---|---|
 | `install.sh` | One-line macOS installer (no Admin/sudo): clones/updates `~/.local/share/nine-lima-src` (with `gh repo clone` fallback for private repos) and runs `lima-cli setup` |
-| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `check-drift`, `proxy`, plus a thin `limactl` front door for `start` / `stop` / `shell` / `list` / `restart` / `delete` / `remove` / `rm` (NIN-393). `start` is not `start-vm`. Official `lima` is not replaced |
+| `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `tailscale`, `verify-vm`, `check-drift`, `proxy`, plus a thin `limactl` front door for `start` / `stop` / `shell` / `list` / `restart` / `delete` / `remove` / `rm` (NIN-393). `start` is not `start-vm`. Official `lima` is not replaced |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
-| `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy, optionally authenticates Tailscale, optionally configures OpenCode credentials from secure stdin, and runs verification (no skill downloads — NIN-279) |
-| `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT`; configured OpenCode services restart after env convergence |
+| `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy, optionally authenticates Tailscale (pre-finalize on new VM, or 256-bit token-gated boot handoff on existing finalized VM), optionally configures OpenCode credentials from secure stdin, and runs verification (no skill downloads — NIN-279) |
+| `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT` and `--tailscale-auth-key-stdin\|-file`; configured OpenCode services restart after env convergence |
+| `scripts/tailscale-vm.sh` / `scripts/tailscale-handoff-lib.sh` | Host-controlled Tailscale workflow for finalized VMs (`lima-cli tailscale <login\|auth-key\|status>`): interactive AuthURL session and 256-bit token-gated one-shot auth-key handoff during root boot provisioning, with NO guest `--operator` or runtime `sudo` |
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers and configured OpenCode restart / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
@@ -100,16 +101,32 @@ Current settings as of this writing:
   session (`pam_env`) — proven, see guides/03)** from official
   Ubuntu signed repos only; **single path** — proxy when marker=present
   (retry only, no direct fallback, loud failure), direct when absent.
-  **Tailscale (NIN-266)** uses the official suite-specific signed apt repo
-  (not `install.sh | sh`): `tailscale` + `tailscale-archive-keyring` are
-  installed, `tailscaled` is enabled/started and self-verified, and a
-  marker-derived systemd drop-in gives the daemon the selected explicit
-  proxy. Authentication is not an image artifact: the create-vm key is
-  transferred over stdin to a root-only `/run` file, passed to Tailscale as
-  `--auth-key=file:<path>`, then zeroed/deleted. Direct key argv remains an
-  accepted compatibility form but is discouraged and never printed; the
-  recommended form is `--tailscale-auth-key-stdin`. Generic verification
-  reports, but does not require, a logged-in backend. **NIN-270** installs
+  **Tailscale (NIN-266 / NIN-268 Option 1)** uses the official suite-specific
+  signed apt repo (not `install.sh | sh`): `tailscale` +
+  `tailscale-archive-keyring` are installed, `tailscaled` is enabled/started
+  and self-verified, `tailscale set --operator="" --ssh=false --accept-routes=false`
+  keeps daemon mutation root-locked on every boot, and a marker-derived systemd
+  drop-in gives the daemon the selected explicit proxy. Inside finalized VMs,
+  `tailscale up/down/set/funnel/serve/logout` are intentionally denied to the
+  unprivileged runtime user (enforced and tested by `compromise-guest.sh`).
+  Instead, Tailscale login/auth-key is host-controlled via `lima-cli tailscale`:
+  - `lima-cli tailscale login [name] [--proxy PORT] [--no-wait]` reboots the
+    finalized VM with a transient non-secret cidata param (`NINE_LIMA_TS_ACTION=login`,
+    stripped from `lima.yaml` right after `limactl start`), starting a bounded
+    10m root transient unit (`nine-lima-tailscale-login.service`) so `tailscaled`
+    exposes a live `AuthURL` read unprivileged from the Mac host and resets
+    Serve/Funnel upon login completion.
+  - `lima-cli tailscale auth-key [name] (--stdin | --file PATH) [--proxy PORT]`
+    (and `--tailscale-auth-key-*` on `start-vm` / `create-vm` for existing
+    finalized VMs) generates a single-use 256-bit random token on the host,
+    writes only `SHA256(token)` transiently to `lima.yaml` (removed right after
+    `limactl start`), and streams `TOKEN\nKEY\n` over `limactl shell` to a
+    root-owned 45s one-shot Unix socket `/run/nine-lima-ts-handoff.sock` during
+    `mode: system`. Root verifies `hmac.compare_digest(sha256(token), expected)`
+    (ignoring unauthenticated guest writes), immediately closes/unlinks the
+    socket, writes the key briefly to a `0600` `/run` file for `tailscale up
+    --auth-key=file:...`, zero-wipes/removes the file, and finishes finalization.
+    Generic verification reports, but does not require, a logged-in backend. **NIN-270** installs
   nftables and a dedicated `nine_lima_tailscale` OUTPUT table. It accepts
   conntrack `established,related` replies and rejects other output to IPv4
   `100.64.0.0/10` and IPv6 `fd7a:115c:a1e0::/48`, while explicitly preserving

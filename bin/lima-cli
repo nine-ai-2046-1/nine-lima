@@ -50,9 +50,13 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
 用法:
   lima-cli setup                       一次性：裝 Lima(免Admin+SHA256) + 部署 CLI/模板/guides/skills
   lima-cli create-vm [name] [flags]    建加固 VM（自動驗證）。name 預設 = 當前資料夾名
-  lima-cli start-vm [name] [--proxy PORT]  Start an existing VM (NIN-291: wraps
-                     limactl start + the nine-lima start steps — marker write →
-                     ensure → guest converge → sync-env). name defaults to the folder name
+  lima-cli start-vm [name] [--proxy PORT] [Tailscale flags]
+                     Start an existing VM (NIN-291: wraps limactl start + the
+                     nine-lima start steps — marker write → ensure → guest
+                     converge → sync-env). name defaults to the folder name
+  lima-cli tailscale <login|auth-key|status> [name] [flags]
+                     Host-controlled Tailscale workflow for finalized VMs
+                     (Option 1: no guest `--operator` or runtime `sudo`)
   lima-cli start [args...]             Thin limactl start only. NOT start-vm: does not run
                      start-vm.sh or marker → ensure → converge → sync-env
   lima-cli stop|shell|list [args...]   Thin limactl front door (same verb, same remaining args)
@@ -98,6 +102,22 @@ start-vm flags (passed to scripts/start-vm.sh; only starts EXISTING VMs):
                      reserved for the SSRF relay, no default, no auto-detect
                      (Decision 2026-12-02); omit = direct network + stale guest
                      proxy config cleared
+  --tailscale-auth-key-stdin
+                     Authenticate an existing finalized VM via one-shot 256-bit
+                     token-gated boot handoff (key read from stdin; never stored)
+  --tailscale-auth-key-file PATH
+                     Read Tailscale auth key from a protected host file
+
+tailscale 子指令（scripts/tailscale-vm.sh — 專為 finalized 無 sudo VM 設計）:
+  lima-cli tailscale status [name]
+                     Unprivileged `tailscale status` + `tailscale ip -4`
+  lima-cli tailscale login [name] [--proxy PORT] [--no-wait]
+                     Reboot finalized VM with bounded interactive login session,
+                     print `https://login.tailscale.com/...` AuthURL on Mac host,
+                     and wait for Running (unless --no-wait)
+  lima-cli tailscale auth-key [name] (--stdin | --file PATH) [--proxy PORT]
+                     Reboot finalized VM and deliver auth key via one-shot
+                     256-bit token handoff (no guest `--operator` or `sudo`)
 
 proxy 子指令（scripts/proxy.sh）:
   lima-cli proxy status [name]   狀態報告（present: host/relay/tunnel/guest probe）
@@ -121,6 +141,9 @@ proxy 子指令（scripts/proxy.sh）:
   lima-cli verify-vm my-app --compromise-test       # NIN-267: bounded attacker simulation, no sudo
   lima-cli start-vm my-app --proxy 9999             # nine-lima start + host proxy port 9999
   lima-cli start-vm my-app                          # nine-lima start + direct network
+  lima-cli tailscale login my-app                   # interactive AuthURL login from Mac host
+  printf '%s' "$TS_KEY" | lima-cli tailscale auth-key my-app --stdin
+  lima-cli tailscale status my-app                  # check Tailscale state & 100.x.y.z IP
   lima-cli start my-app                             # thin limactl start only, NOT start-vm
   lima-cli stop my-app                              # thin limactl stop
   lima-cli shell my-app                             # thin limactl shell
@@ -256,6 +279,31 @@ case "$cmd" in
         ;;
       *)
         echo "lima-cli proxy: 未知子指令: ${sub}（status|ensure|stop|sync-env）" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
+  tailscale)
+    # Host-controlled Tailscale login/auth-key/status for finalized VMs
+    export PATH="$HOME/.local/bin:$PATH"
+    sub="${1:-help}"
+    [ $# -gt 0 ] && shift || true
+    case "$sub" in
+      help|--help|-h)
+        exec bash "$CLI_HOME/scripts/tailscale-vm.sh" --help
+        ;;
+      status|login|auth-key)
+        if [ $# -gt 0 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+          exec bash "$CLI_HOME/scripts/tailscale-vm.sh" "$sub" --help
+        fi
+        name=""
+        if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then name="$1"; shift; fi
+        [ -n "$name" ] || name="$(default_vm_name)"
+        exec bash "$CLI_HOME/scripts/tailscale-vm.sh" "$sub" "$name" "$@"
+        ;;
+      *)
+        echo "lima-cli tailscale: 未知子指令: ${sub}（login|auth-key|status）" >&2
         exit 1
         ;;
     esac
