@@ -136,6 +136,7 @@ freshness_checks() {
   check_cmd reboot-required-state 'if [ -f /var/run/reboot-required ]; then echo "reboot required (operator-controlled restart; never automatic)"; else echo "no reboot-required marker"; fi'
   check_cmd opencode-latest 'installed="$(sed -n "s/^opencode_installed=//p" /var/lib/nine-lima/evidence/freshness.txt)"; latest="$(sed -n "s/^opencode_latest=//p" /var/lib/nine-lima/evidence/freshness.txt)"; current="$(opencode --version | awk '\''{print $NF}'\'' | sed '\''s/^v//'\'')"; [ -n "$installed" ] && [ "$installed" = "$latest" ] && [ "$current" = "$installed" ] || exit 1; echo "installed=$current provision-latest=$latest"'
   check_cmd typescript-version 'tsc --version'
+  check_cmd antigravity-evidence 'installed="$(sed -n "s/^antigravity_version=//p" /var/lib/nine-lima/evidence/apps.txt 2>/dev/null)"; current="$(agy --version 2>/dev/null | head -1)"; [ -n "$installed" ] && [ "$installed" = "$current" ] || exit 1; echo "antigravity=$current (build evidence)"'
   check_cmd source-tool-commits 'nine="$(git -C /opt/nine-gh rev-parse --short HEAD)" || exit 1; linear="$(git -C /opt/linear-cli rev-parse --short HEAD)" || exit 1; [ -n "$nine" ] && [ -n "$linear" ] || exit 1; printf "nine-gh=%s linear-cli=%s\\n" "$nine" "$linear"'
   echo "  ℹ️  Point-in-time result only: signed APT candidates + npm latest were checked now; this is not a perpetual zero-CVE claim. Non-APT software requires explicit rebuild/create-vm rerun."
 }
@@ -160,6 +161,7 @@ check_cmd pip3     'python3 -m pip --version | cut -d, -f1'
 check_cmd cargo    'cargo --version'
 check_cmd rustc    'rustc --version'
 check_cmd opencode 'opencode --version'
+check_cmd antigravity 'agy --version'
 check_cmd git      'git --version'
 # NIN-276: GitHub CLI (apt, signed Ubuntu repos), the nine-gh clone and
 # the global ngh wrapper. Bare `ngh` prints its usage and exits 0 with NO

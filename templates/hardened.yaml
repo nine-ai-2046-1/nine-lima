@@ -1015,10 +1015,20 @@ provision:
         printf 'finalized_before_capture=%s\n' "$([ -e /var/lib/nine-lima/runtime-finalized ] && echo yes || echo no)"
       } > "$OUT/pre-finalizer.txt"
 
+      AGY_PATH="$(command -v agy || true)"
+      [ -n "$AGY_PATH" ] || { echo "NIN-375: antigravity CLI missing from PATH at evidence time" >&2; exit 1; }
+      AGY_VERSION="$("$AGY_PATH" --version 2>/dev/null | head -1)"
+      [ -n "$AGY_VERSION" ] || { echo "NIN-375: antigravity CLI not runnable at evidence time" >&2; exit 1; }
+      {
+        printf 'captured_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'antigravity_cli=%s\n' "$AGY_PATH"
+        printf 'antigravity_version=%s\n' "$AGY_VERSION"
+      } > "$OUT/apps.txt"
+
       rm -f "$OUT/manifest.sha256"
       (
         cd "$OUT"
-        sha256sum freshness.txt firewall.txt services.txt ingress.txt policy.txt pre-finalizer.txt unattended-dry-run.txt > manifest.sha256
+        sha256sum freshness.txt firewall.txt services.txt ingress.txt policy.txt pre-finalizer.txt unattended-dry-run.txt apps.txt > manifest.sha256
       )
       chmod 0444 "$OUT"/*
       chown -R root:root "$OUT"
@@ -1027,6 +1037,60 @@ provision:
       chmod 0555 "$EVIDENCE"
       chmod 0444 "$EVIDENCE"/*
       echo "NIN-268: build verification evidence complete at $EVIDENCE"
+
+  # Default app layer: apps that EVERY VM must ship. Build-time only, root
+  # context, no runtime sudo exists by design (NIN-268). Each app installs to
+  # a root-owned system path so the runtime user cannot mutate it; the version
+  # is whatever the vendor publishes at build time (the vendor installer
+  # resolves "latest" itself and verifies the payload checksum).
+  - mode: data
+    path: /usr/local/sbin/nine-lima-install-apps
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      # NIN-375: build-time default app layer. Idempotent; runs as root during
+      # provisioning only. A failure here fails the build on purpose: a VM
+      # without the default apps is not an acceptable VM.
+      set -euo pipefail
+      [ "$(id -u)" -eq 0 ] || { echo "NIN-375: app layer requires root provisioning context" >&2; exit 1; }
+      umask 022
+
+      AGY_PREFIX=/usr/local/bin
+      AGY_BIN="$AGY_PREFIX/agy"
+      # cloud-init runs system scripts with a sanitised env (HOME unset); the
+      # vendor bootstrapper dereferences $HOME for its staging dir, so give it
+      # an explicit one.
+      AGY_HOME=/root
+      ANTIGRAVITY_INSTALLER="https://antigravity.google/cli/install.sh"
+
+      log() { printf 'NIN-375: %s\n' "$*"; }
+
+      install_antigravity() {
+        if [ -x "$AGY_BIN" ]; then
+          log "antigravity already installed: $("$AGY_BIN" --version 2>/dev/null | head -1 || echo unknown)"
+          return 0
+        fi
+        local tmp
+        tmp="$(mktemp)"
+        # TLS-only, pinned host. The bootstrapper itself is not hash-pinned (it
+        # is the vendor's moving entrypoint); the payload it downloads IS
+        # checksum-verified against the vendor manifest, and the bootstrapper
+        # aborts on mismatch.
+        curl -fsSL --proto '=https' --tlsv1.2 \
+          --retry 5 --retry-delay 5 --connect-timeout 20 --max-time 600 \
+          -o "$tmp" "$ANTIGRAVITY_INSTALLER"
+        grep -q 'antigravity' "$tmp" || { echo "NIN-375: unexpected antigravity bootstrapper payload" >&2; exit 1; }
+        HOME="$AGY_HOME" bash "$tmp" --dir "$AGY_PREFIX"
+        rm -f "$tmp"
+        chown root:root "$AGY_BIN"
+        chmod 0755 "$AGY_BIN"
+        "$AGY_BIN" --version >/dev/null
+        log "antigravity installed: $("$AGY_BIN" --version | head -1)"
+      }
+
+      install_antigravity
+      log "default app layer complete"
 
   - mode: data
     path: /usr/local/sbin/nine-lima-runtime-finalizer
@@ -1669,6 +1733,10 @@ provision:
       fi
       printf 'OpenCode installed at latest: %s\n' "$OPENCODE_VERSION"
       tsc --version
+
+      # NIN-375: default app layer (e.g. Antigravity CLI). Runs before evidence
+      # so apps.txt/manifest capture the installed versions.
+      /usr/local/sbin/nine-lima-install-apps
 
       if [ -f /var/run/reboot-required ]; then
         echo "NIN-269 note: reboot required after build-time full-upgrade; no automatic reboot (D-004/D-010)" >&2
