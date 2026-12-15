@@ -311,3 +311,47 @@ pins/holds that can quietly retain stale software; a permanent zero-CVE claim.
 3. **Static `portForwards` `1..65535` `proto: any` `ignore: true` (`guestIP: "0.0.0.0"`, `guestIPMustBeZero: false`):** Replaces the single-port `__NIN273_PROXY_PORT__` placeholder with Lima's full-interface, full-range ignore rule (`guestIP: "0.0.0.0"`, `guestIPMustBeZero: false`, `guestPortRange: [1, 65535]`, `proto: any`, `ignore: true`). Omitting `guestIP` in Lima 2.3.0 defaults to `127.0.0.1` and still lets `0.0.0.0` / `[::]` listeners (such as `tailscaled` UDP `41641` and OpenCode TCP `4400`) auto-forward; adding `guestIP: "0.0.0.0"` + `guestIPMustBeZero: false` disables all guest->host TCP/UDP auto-forwarding except SSH across all bind addresses, eliminating multi-VM `127.0.0.1:41641` UDP and OpenCode TCP port collisions while protecting the dedicated `ssh -R` guest proxy listener and allowing `limactl template validate templates/hardened.yaml` directly without placeholder rendering.
 
 **Related:** NIN-268, NIN-267, NIN-272, NIN-273, NIN-280, NIN-291.
+
+## D-012 — 2026-12-15 — Proxy mode is out of scope for testing; direct mode only (NIN-503)
+
+**Decision:** Do not test the Lima VM proxy path any more. No
+`create-vm --proxy …` runs, no guest proxy env experiments, no attempts to fix
+proxy-mode bring-up. `proxy.sh`, `proxy-relay.py` and the `/etc/environment`
+proxy handling stay exactly as they are — dormant, not deleted. All builds and
+verifications run in direct mode. When the host has a system proxy enabled, a
+direct-mode outbound check that reports `direct outbound failed
+(http_code=000)` is a known environment condition, not a code defect, and must
+not block a merge.
+
+**Rationale:** The narrow proxy path (D-004/D-005) exists only for hosts that
+reach the internet through a VPN client. That original problem was solved
+inside the VPN app's own settings, so there is no current proxy use case; while
+proxy mode reliably fails before provisioning starts (cloud-init aborts in
+Lima's own per-boot `00-lima.boot.sh`), i.e. host-side, not template-side. Owner
+decision 2026-12-15: cost of maintaining/testing it exceeds value.
+
+**Alternatives rejected:** fixing proxy-mode bring-up (no use case, unknown
+host-side cost); deleting the proxy code outright (keeps a future option at
+zero runtime cost, and removal would invalidate D-004/D-005 evidence).
+
+**Related:** NIN-503, NIN-273, D-004, D-005, D-011.
+
+## D-013 — 2026-12-15 — Project knowledge lives in `dev/docs/`, not in agent memory
+
+**Decision:** Anything learned that is specific to this project — environment
+gotchas, verifier semantics, workflow rules, accepted workarounds — is written
+to `dev/docs/agent-operating-notes.md` (append/extend as needed) instead of
+being kept in a coding agent's private long-term memory. Every agent starts work
+by reading that file, `tech.md` and this log.
+
+**Rationale:** Agent memory is per-user, capacity-limited and invisible to
+reviewers; repository docs are versioned, reviewable, and survive agent or
+machine changes. The proxy rule (D-012) was the trigger: it is project
+knowledge, so it belongs here.
+
+**Alternatives rejected:** keeping operational rules in the agent's memory store
+(rejected: not reviewable, already hit its size limit, lost on agent change);
+putting them in `guides/` (rejected: guides are end-user facing, these are
+maintainer/agent notes).
+
+**Related:** NIN-503, D-002, D-012.

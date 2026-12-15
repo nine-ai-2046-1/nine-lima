@@ -16,6 +16,7 @@ traceable notes here so reviewers can follow without re-reading the code.
 | [tech.md](tech.md) | Technical overview: architecture, components, current state |
 | [decisions.md](decisions.md) | Decision log: what we chose, why, and what we rejected |
 | [nin267-reviewer-guide.md](nin267-reviewer-guide.md) | NIN-267 assumed-compromise command, matrix, and real-tailnet review gate |
+| [agent-operating-notes.md](agent-operating-notes.md) | Maintainer/agent operating notes: build gotchas, verifier semantics, proxy policy (D-012), GitHub/Linear flow. **Read before starting work** |
 
 ## Conventions
 
@@ -24,3 +25,6 @@ traceable notes here so reviewers can follow without re-reading the code.
 - Each decision references the Linear issue(s) it came from.
 - Findings from audits live in `dev/docs/` as their own `.md` file and are
   linked from `tech.md`.
+- Project-specific operating knowledge (environment gotchas, accepted
+  workarounds, workflow rules) goes to `agent-operating-notes.md`, not into a
+  coding agent's memory (D-013).
