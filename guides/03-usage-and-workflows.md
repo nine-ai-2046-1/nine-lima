@@ -248,6 +248,26 @@ The managed backend remains loopback-only. The gateway on port 4400 binds inside
 the guest but NIN-272 permits fresh ingress only from the `tailscale0` peer
 ranges; there is no Lima forwarding or public Tailscale endpoint.
 
+### VMs without OpenCode (NIN-530)
+
+If the VM is not meant to host OpenCode, skip it at create time:
+
+```bash
+lima-cli create-vm lean-vm --skip opencode
+```
+
+The OpenCode CLI is then not installed and the managed backend/gateway are
+never configured or enabled; the rest of the toolchain (node/npm/TypeScript,
+Python, Rust, git/gh, linear-cli, Tailscale, the default app layer) is
+unchanged. `--skip opencode` cannot be combined with `--opencode-username`,
+`--opencode-password-stdin` or `--opencode-port`.
+
+The choice is recorded per VM as a presence marker on the read-only
+`~/lima-shared/.instances/<vm>.skip-opencode`; `lima-cli verify-vm` reports the
+OpenCode checks as waived (not failed) for such a VM. Re-running `create-vm`
+without `--skip opencode` removes the marker, so the next boot provisions
+OpenCode again.
+
 After Tailscale authentication, the exact human proof is:
 
 ```bash

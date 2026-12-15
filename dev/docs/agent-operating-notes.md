@@ -51,6 +51,15 @@ outbound check prints `direct outbound failed (http_code=000)` (Lima rewrites
 the host proxy to the gateway address). Record it as environment, never as a
 merge blocker.
 
+## 2b. Optional features (skip markers)
+
+`create-vm --skip opencode` (NIN-530) writes
+`~/lima-shared/.instances/<vm>.skip-opencode`; the guest keys it by hostname
+with the `lima-` prefix stripped. Every consumer must treat **presence as the
+only signal**: provisioning (`templates/hardened.yaml`), the evidence builder
+(`opencode_installed=skipped`) and `verify-vm` (checks reported as waived).
+Never infer "skipped" from a missing binary — a missing binary is a failure.
+
 ## 3. Verification semantics
 
 - A check that only tests "stdout is non-empty" **false-passes** on a broken

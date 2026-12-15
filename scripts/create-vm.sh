@@ -31,6 +31,11 @@ usage() {
   --opencode-port PORT
                      Tailscale-only OpenCode access port (1024-65535)
                      All three OpenCode options must be supplied together.
+  --skip FEATURE     Do not install a preset feature on this VM. Currently
+                     only `opencode` is supported: the OpenCode CLI and its
+                     managed access service are left out (the rest of the
+                     toolchain is unchanged). NIN-530. Cannot be combined
+                     with --opencode-username/-password-stdin/-port.
 EOF
   exit 1
 }
@@ -43,6 +48,7 @@ PROXY_GIVEN=0; PROXY_PORT_OPT=""
 TAILSCALE_AUTH_GIVEN=0; TAILSCALE_AUTH_SOURCE=""; TAILSCALE_AUTH_KEY=""
 OPENCODE_GIVEN=0; OPENCODE_USERNAME=""; OPENCODE_PASSWORD=""
 OPENCODE_PASSWORD_STDIN=0; OPENCODE_PORT=""
+SKIP_OPENCODE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --cpus)           CPUS="$2"; shift 2 ;;
@@ -89,6 +95,19 @@ while [ $# -gt 0 ]; do
       if [ $# -lt 2 ]; then echo "ERROR: --opencode-port requires a value" >&2; exit 1; fi
       OPENCODE_GIVEN=1; OPENCODE_PORT="$2"; shift 2 ;;
     --opencode-port=*) OPENCODE_GIVEN=1; OPENCODE_PORT="${1#*=}"; shift ;;
+    --skip)
+      if [ $# -lt 2 ]; then echo "ERROR: --skip requires a feature name (supported: opencode)" >&2; exit 1; fi
+      case "$2" in
+        opencode) SKIP_OPENCODE=1 ;;
+        *) echo "ERROR: unsupported --skip feature '$2' (supported: opencode)" >&2; exit 1 ;;
+      esac
+      shift 2 ;;
+    --skip=*)
+      case "${1#*=}" in
+        opencode) SKIP_OPENCODE=1 ;;
+        *) echo "ERROR: unsupported --skip feature '${1#*=}' (supported: opencode)" >&2; exit 1 ;;
+      esac
+      shift ;;
     *) echo "❌ 未知選項: $1"; usage ;;
   esac
 done
@@ -122,6 +141,11 @@ fi
 # validated before template installation, marker writes, or VM access. Password
 # bytes arrive only on stdin and are never echoed, persisted in the proxy marker,
 # or supplied in a host/guest command argument.
+if [ "$SKIP_OPENCODE" -eq 1 ] && [ "$OPENCODE_GIVEN" = 1 ]; then
+  echo "ERROR: --skip opencode cannot be combined with --opencode-* options" >&2
+  exit 1
+fi
+
 if [ "$OPENCODE_GIVEN" = 1 ]; then
   if [ -z "$OPENCODE_USERNAME" ] || [ "$OPENCODE_PASSWORD_STDIN" -ne 1 ] \
     || [ -z "$OPENCODE_PORT" ]; then
@@ -284,6 +308,20 @@ else
   echo "❌ 咪有 $PROXY_SH" >&2
   exit 1
 fi
+
+# 2.55) NIN-530: per-VM feature marker on the read-only lima-shared mount.
+#  Presence is the only signal (same contract as the proxy marker): the guest
+#  keys it by its own hostname, so VMs never inherit each other choice.
+FEATURE_DIR="$HOME/lima-shared/.instances"
+mkdir -p "$FEATURE_DIR"
+OPENCODE_SKIP_MARKER="$FEATURE_DIR/$VM_NAME.skip-opencode"
+if [ "$SKIP_OPENCODE" -eq 1 ]; then
+  : > "$OPENCODE_SKIP_MARKER"
+  chmod 0644 "$OPENCODE_SKIP_MARKER"
+  echo "==> --skip opencode: OpenCode CLI + managed access service disabled for $VM_NAME"
+else
+  rm -f "$OPENCODE_SKIP_MARKER"
+fi
 INSTANCE_YAML="$HOME/.lima/$VM_NAME/lima.yaml"
 if [ -f "$INSTANCE_YAML" ]; then
   # Existing instances contain resolved provision and portForwards copies.
@@ -335,13 +373,14 @@ wait_for_provision_completion() {
 # treat the VM as provisioned.
 assert_provisioned() {
   local vm="$1" tries=240
+  # NIN-530: --skip opencode removes the OpenCode CLI by design, so the
+  # artefact gate drops that one requirement when the per-VM marker is set.
+  local required='test -d /var/lib/nine-lima/evidence && command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && command -v opencode >/dev/null 2>&1 && command -v tailscale >/dev/null 2>&1'
+  if [ "$SKIP_OPENCODE" -eq 1 ]; then
+    required='test -d /var/lib/nine-lima/evidence && command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && command -v tailscale >/dev/null 2>&1'
+  fi
   for ((i=1; i<=tries; i++)); do
-    if limactl shell "$vm" -- /bin/bash -lc \
-      'test -d /var/lib/nine-lima/evidence \
-        && command -v node >/dev/null 2>&1 \
-        && command -v npm >/dev/null 2>&1 \
-        && command -v opencode >/dev/null 2>&1 \
-        && command -v tailscale >/dev/null 2>&1' >/dev/null 2>&1; then
+    if limactl shell "$vm" -- /bin/bash -lc "$required" >/dev/null 2>&1; then
       echo "==> provisioning evidence verified in guest"
       return 0
     fi
@@ -507,4 +546,8 @@ fi
 
 printf '\n🎉 VM Ready for user: %s (runtime finalized)\n' "$VM_NAME"
 printf '   進入 VM: export PATH="$HOME/.local/bin:$PATH" && limactl shell %s\n' "$VM_NAME"
-printf '   內用工具: node -v / python3 --version / pip3 -V / opencode --version\n'
+if [ "$SKIP_OPENCODE" -eq 1 ]; then
+  printf '   內用工具: node -v / python3 --version / pip3 -V（--skip opencode：冇 opencode）\n'
+else
+  printf '   內用工具: node -v / python3 --version / pip3 -V / opencode --version\n'
+fi
