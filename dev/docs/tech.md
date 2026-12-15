@@ -34,6 +34,7 @@ installs the toolchain, and verifies the result.
 | `scripts/check-template-drift.sh` | NIN-280: **read-only** three-way drift detection — repo `templates/hardened.yaml` rendered with the marker port vs deployed `~/.lima/_templates/hardened.yaml` vs each instance `~/.lima/<name>/lima.yaml` (`limactl list`, field level). Exit 0 = clean, 1 = drift, 2 = usage error; never writes, never probes a port (D-005), no VM boot. Exposed as `lima-cli check-drift [name]` |
 | `scripts/build-and-deploy.sh` | Deploys CLI/template/guides/skills to their usage locations |
 | `templates/hardened.yaml` | The hardened Lima template (see below) |
+| `/usr/local/sbin/nine-lima-install-apps` (in-template, NIN-503) | Build-time **default app layer**: installs the preset agent CLIs every new VM should ship with (currently the Antigravity CLI `agy`, version tracked from the vendor installer), run from Stage C after the toolchain and before `nine-lima-build-evidence`, which records `apps.txt` into `manifest.sha256` |
 | `agents/lima-cli/SKILL.md` | Master copy of the coding-agent skill |
 | `guides/` | User guides (deployed to `~/lima-shared/nine-lima/guides/`) |
 
