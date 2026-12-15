@@ -908,12 +908,24 @@ provision:
       DRY_OUTPUT="$OUT/unattended-dry-run.txt"
       unattended-upgrade --dry-run --debug > "$DRY_OUTPUT" 2>&1
       DRY_ACTIONS="$(grep -Ec '^Packages that will be (upgraded|installed):' "$DRY_OUTPUT" || true)"
-      OPENCODE_INSTALLED="$(opencode --version | awk '{print $NF}' | sed 's/^v//')"
-      OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
+      # NIN-530: a --skip opencode VM has no OpenCode to compare; the marker
+      # (not a missing binary) has to be the reason the check is waived.
+      EVIDENCE_VM_NAME="$(hostname)"
+      case "$EVIDENCE_VM_NAME" in lima-*) EVIDENCE_VM_NAME="${EVIDENCE_VM_NAME#lima-}" ;; esac
+      EVIDENCE_SKIP_FILE="$MOUNT_PT/.instances/${EVIDENCE_VM_NAME}.skip-opencode"
+      SKIP_OPENCODE=0
+      if [ -f "$EVIDENCE_SKIP_FILE" ]; then SKIP_OPENCODE=1; fi
+      if [ "$SKIP_OPENCODE" -eq 1 ]; then
+        OPENCODE_INSTALLED="skipped"
+        OPENCODE_LATEST="skipped"
+      else
+        OPENCODE_INSTALLED="$(opencode --version | awk '{print $NF}' | sed 's/^v//')"
+        OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
+      fi
       [ "$PENDING" -eq 0 ]
       [ "$HELD" -eq 0 ]
       [ "$DRY_ACTIONS" -eq 0 ]
-      [ -n "$OPENCODE_INSTALLED" ] && [ "$OPENCODE_INSTALLED" = "$OPENCODE_LATEST" ]
+      [ "$SKIP_OPENCODE" -eq 1 ] || { [ -n "$OPENCODE_INSTALLED" ] && [ "$OPENCODE_INSTALLED" = "$OPENCODE_LATEST" ]; }
       {
         printf 'apt_pending=%s\n' "$PENDING"
         printf 'apt_held=%s\n' "$HELD"
@@ -1741,9 +1753,19 @@ provision:
       # NIN-268: global npm software is provisioned by root, not by a user
       # stage that relies on runtime sudo. Proxy variables were exported from
       # the marker by the NIN-276 block above; absent mode is direct.
+      # NIN-530: `create-vm --skip opencode` leaves a per-VM presence marker on
+      # the read-only lima-shared mount. Presence (never absence-detection) is
+      # the only signal, same contract as the NIN-273 proxy marker.
+      VM_HOSTNAME="$(hostname)"
+      case "$VM_HOSTNAME" in lima-*) VM_HOSTNAME="${VM_HOSTNAME#lima-}" ;; esac
+      OPENCODE_SKIP_FILE="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null)/.instances/${VM_HOSTNAME}.skip-opencode"
+      SKIP_OPENCODE=0
+      if [ -f "$OPENCODE_SKIP_FILE" ]; then SKIP_OPENCODE=1; fi
+      NPM_PACKAGES="@opencode/cli typescript"
+      if [ "$SKIP_OPENCODE" -eq 1 ]; then NPM_PACKAGES="typescript"; fi
       npm_ok=0
       for i in 1 2 3; do
-        if npm install -g @opencode/cli typescript --fetch-retries=5; then
+        if npm install -g $NPM_PACKAGES --fetch-retries=5; then
           npm_ok=1
           break
         fi
@@ -1751,9 +1773,13 @@ provision:
         sleep 10
       done
       [ "$npm_ok" -eq 1 ] || {
-        echo "NIN-275: latest @opencode/cli install/update failed after retries" >&2
+        echo "NIN-275: latest $NPM_PACKAGES install/update failed after retries" >&2
         exit 1
       }
+      if [ "$SKIP_OPENCODE" -eq 1 ]; then
+        echo "NIN-530: --skip opencode — OpenCode CLI not installed and its managed service stays disabled"
+        tsc --version
+      else
       OPENCODE_VERSION="$(opencode --version)"
       OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
       OPENCODE_NORMALIZED="$(printf '%s\n' "$OPENCODE_VERSION" | awk '{print $NF}' | sed 's/^v//')"
@@ -1764,6 +1790,7 @@ provision:
       fi
       printf 'OpenCode installed at latest: %s\n' "$OPENCODE_VERSION"
       tsc --version
+      fi
 
       # NIN-375: default app layer (e.g. Antigravity CLI). Runs before evidence
       # so apps.txt/manifest capture the installed versions.

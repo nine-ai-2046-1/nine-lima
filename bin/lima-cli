@@ -91,6 +91,9 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
                      Tailscale-only OpenCode port (1024-65535; 7891, 49374,
                      and the selected proxy port are reserved). Supply all
                      three OpenCode options together.
+  --skip FEATURE     NIN-530: 唔裝某個預設 feature（現時只支援 opencode）；
+                     OpenCode CLI 同 managed service 都會缺席，其餘 toolchain
+                     不變。唔可以同 --opencode-* 一齊用
   --dry-run          只顯示會建咩，唔真係建
 
 start-vm flags (passed to scripts/start-vm.sh; only starts EXISTING VMs):

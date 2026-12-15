@@ -34,6 +34,9 @@ PASS=0; FAIL=0
 ok()  { echo "  ✅ PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "  ❌ FAIL: $1"; FAIL=$((FAIL+1)); }
 run() { limactl shell "$VM" -- bash -lc "$1" 2>/dev/null; }
+# NIN-530: presence marker on the read-only lima-shared mount (per-VM) waives
+# OpenCode checks explicitly instead of letting them fail like a broken build.
+SKIP_OPENCODE="$(run 'd="$(awk '\''$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }'\'' /etc/fstab 2>/dev/null)"; h="$(hostname)"; case "$h" in lima-*) h="${h#lima-}" ;; esac; if [ -n "$d" ] && [ -f "$d/.instances/$h.skip-opencode" ]; then echo yes; else echo no; fi')"
 
 echo "═══ 0. Instance state ═══"
 STATE="$(limactl list | awk -v n="$VM" '$1==n {print $2, $4}')"
@@ -134,7 +137,11 @@ freshness_checks() {
   check_cmd apt-hold-evidence 'held="$(sed -n "s/^apt_held=//p" /var/lib/nine-lima/evidence/freshness.txt)"; [ "$held" = 0 ] || exit 1; echo "0 held packages (root build evidence)"'
   check_cmd unattended-dry-run 'actions="$(sed -n "s/^unattended_dry_run_actions=//p" /var/lib/nine-lima/evidence/freshness.txt)"; [ "$actions" = 0 ] || exit 1; echo "unattended dry-run completed; 0 actions (root build evidence)"'
   check_cmd reboot-required-state 'if [ -f /var/run/reboot-required ]; then echo "reboot required (operator-controlled restart; never automatic)"; else echo "no reboot-required marker"; fi'
+  if [ "$SKIP_OPENCODE" = yes ]; then
+    ok "opencode-latest waived (--skip opencode marker present)"
+  else
   check_cmd opencode-latest 'installed="$(sed -n "s/^opencode_installed=//p" /var/lib/nine-lima/evidence/freshness.txt)"; latest="$(sed -n "s/^opencode_latest=//p" /var/lib/nine-lima/evidence/freshness.txt)"; current="$(opencode --version | awk '\''{print $NF}'\'' | sed '\''s/^v//'\'')"; [ -n "$installed" ] && [ "$installed" = "$latest" ] && [ "$current" = "$installed" ] || exit 1; echo "installed=$current provision-latest=$latest"'
+  fi
   check_cmd typescript-version 'tsc --version'
   check_cmd antigravity-evidence 'installed="$(sed -n "s/^antigravity_version=//p" /var/lib/nine-lima/evidence/apps.txt 2>/dev/null)"; recorded="$(sed -n "s/^antigravity_cli=//p" /var/lib/nine-lima/evidence/apps.txt 2>/dev/null)"; current="$(/usr/local/bin/agy --version 2>/dev/null)" || exit 1; current="$(printf "%s\n" "$current" | head -1)"; [ -n "$installed" ] && [ "$installed" = "$current" ] && [ "$recorded" = /usr/local/bin/agy ] && [ "$(command -v agy)" = /usr/local/bin/agy ] || exit 1; echo "antigravity=$current (build evidence, /usr/local/bin/agy)"'
   check_cmd source-tool-commits 'nine="$(git -C /opt/nine-gh rev-parse --short HEAD)" || exit 1; linear="$(git -C /opt/linear-cli rev-parse --short HEAD)" || exit 1; [ -n "$nine" ] && [ -n "$linear" ] || exit 1; printf "nine-gh=%s linear-cli=%s\\n" "$nine" "$linear"'
@@ -160,7 +167,11 @@ check_cmd python3  'python3 --version'
 check_cmd pip3     'python3 -m pip --version | cut -d, -f1'
 check_cmd cargo    'cargo --version'
 check_cmd rustc    'rustc --version'
-check_cmd opencode 'opencode --version'
+if [ "$SKIP_OPENCODE" = yes ]; then
+  ok "opencode waived (--skip opencode marker present); toolchain checks continue"
+else
+  check_cmd opencode 'opencode --version'
+fi
 # NIN-375 (review): resolve and exercise the absolute system path, not bare
 # `agy`; a non-zero --version must FAIL (exit code, not just stdout content),
 # and `command -v agy` must still point at the root-owned binary (catches a
@@ -239,7 +250,11 @@ for unit in ("nine-lima-opencode-backend.service", "nine-lima-opencode-access.se
         assert s.encode() not in pathlib.Path("/proc/"+pid+"/cmdline").read_bytes()
 print("credential is create-time-supplied, non-default, and absent from service argv")'\'''
 else
-  ok "OpenCode service optional and unconfigured (credential flags not supplied)"
+  if [ "$SKIP_OPENCODE" = yes ]; then
+    ok "OpenCode intentionally absent (--skip opencode); managed-service checks waived"
+  else
+    ok "OpenCode service optional and unconfigured (credential flags not supplied)"
+  fi
 fi
 
 # Section 2 retired by NIN-279 (free-tts/edge-tts checks removed); the

@@ -355,3 +355,31 @@ putting them in `guides/` (rejected: guides are end-user facing, these are
 maintainer/agent notes).
 
 **Related:** NIN-503, D-002, D-012.
+
+## D-014 — 2026-12-15 — `--skip opencode` via a per-VM presence marker (NIN-530)
+
+**Decision:** `create-vm` accepts `--skip opencode`, which leaves out the
+OpenCode CLI and never configures/enables its managed backend+gateway. The
+choice travels to the guest as a **presence marker on the read-only
+lima-shared mount**: `~/lima-shared/.instances/<vm>.skip-opencode`, keyed by
+the VM name (the guest strips Lima's `lima-` hostname prefix). Presence is the
+only signal — the same "never infer from absence" contract as the NIN-273 proxy
+marker. Provisioning then installs `typescript` but not `@opencode/cli`, the
+evidence builder records `opencode_installed=skipped` /
+`opencode_latest=skipped`, and `verify-vm` reports the OpenCode checks as
+explicitly waived instead of failing. Re-running `create-vm` without the flag
+deletes the marker.
+
+**Rationale:** a per-VM file (rather than a global "skip" switch like the proxy
+marker, or an extra template/YAML stage) keeps VMs independent, survives
+reboots, needs no instance-YAML rewriting, and does not perturb `check-drift`
+comparisons. Skipping the CLI also skips the managed service activation path,
+which is gated on create-time credentials anyway.
+
+**Alternatives rejected:** global marker (VMs would inherit each other's
+choice); injecting an extra provision stage into the instance YAML (rewritten
+from the template on every `create-vm`, and would show as template drift);
+`--without-opencode` boolean (the issue asked for an extensible `--skip
+<feature>` spelling).
+
+**Related:** NIN-530, NIN-275, NIN-273, D-004, D-005, D-013.
