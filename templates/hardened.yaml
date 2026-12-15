@@ -1015,10 +1015,25 @@ provision:
         printf 'finalized_before_capture=%s\n' "$([ -e /var/lib/nine-lima/runtime-finalized ] && echo yes || echo no)"
       } > "$OUT/pre-finalizer.txt"
 
+      # NIN-375 (review): evidence must describe the root-owned system binary,
+      # not whatever `agy` PATH resolution happens to find. A shadow copy in
+      # the vendor default location (~/.local/bin/agy) would otherwise be
+      # recorded as if it were the shipped binary.
+      AGY_PATH="$(command -v agy || true)"
+      [ -n "$AGY_PATH" ] || { echo "NIN-375: antigravity CLI missing from PATH at evidence time" >&2; exit 1; }
+      [ "$AGY_PATH" = /usr/local/bin/agy ] || { echo "NIN-375: antigravity resolves to $AGY_PATH, expected /usr/local/bin/agy" >&2; exit 1; }
+      AGY_VERSION="$("$AGY_PATH" --version 2>/dev/null | head -1)"
+      [ -n "$AGY_VERSION" ] || { echo "NIN-375: antigravity CLI not runnable at evidence time" >&2; exit 1; }
+      {
+        printf 'captured_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'antigravity_cli=%s\n' "$AGY_PATH"
+        printf 'antigravity_version=%s\n' "$AGY_VERSION"
+      } > "$OUT/apps.txt"
+
       rm -f "$OUT/manifest.sha256"
       (
         cd "$OUT"
-        sha256sum freshness.txt firewall.txt services.txt ingress.txt policy.txt pre-finalizer.txt unattended-dry-run.txt > manifest.sha256
+        sha256sum freshness.txt firewall.txt services.txt ingress.txt policy.txt pre-finalizer.txt unattended-dry-run.txt apps.txt > manifest.sha256
       )
       chmod 0444 "$OUT"/*
       chown -R root:root "$OUT"
@@ -1027,6 +1042,86 @@ provision:
       chmod 0555 "$EVIDENCE"
       chmod 0444 "$EVIDENCE"/*
       echo "NIN-268: build verification evidence complete at $EVIDENCE"
+
+  # Default app layer: apps that EVERY VM must ship. Build-time only, root
+  # context, no runtime sudo exists by design (NIN-268). Each app installs to
+  # a root-owned system path so the runtime user cannot mutate it; the version
+  # is whatever the vendor publishes at build time (the vendor installer
+  # resolves "latest" itself and verifies the payload checksum).
+  - mode: data
+    path: /usr/local/sbin/nine-lima-install-apps
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      # NIN-375: build-time default app layer. Idempotent; runs as root during
+      # provisioning only. A failure here fails the build on purpose: a VM
+      # without the default apps is not an acceptable VM.
+      #
+      # INTEGRITY-PIN EXCEPTION (explicit, recorded): this layer uses the
+      # Antigravity vendor bootstrapper, which is an unpinned, vendor-mutable
+      # install.sh. That is a deliberate exception to the "never use a mutable
+      # install.sh" rule and to the NIN-279 integrity-pin policy further down
+      # this template. Trust anchor = TLS to antigravity.google + the vendor
+      # manifest sha512 check the bootstrapper performs on the payload. We do
+      # not pin a hash because pinning would fail every build whenever the
+      # vendor ships a new release, and the product decision is "every new VM
+      # ships whatever the vendor publishes at build time". Compensating
+      # controls: downloaded to a temp file first (never curl | bash),
+      # sanity-grepped, https-only redirects, and the resulting binary is
+      # root-owned under /usr/local/bin so the runtime user cannot swap it.
+      set -euo pipefail
+      [ "$(id -u)" -eq 0 ] || { echo "NIN-375: app layer requires root provisioning context" >&2; exit 1; }
+      umask 022
+
+      AGY_PREFIX=/usr/local/bin
+      AGY_BIN="$AGY_PREFIX/agy"
+      # cloud-init runs system scripts with a sanitised env (HOME unset); the
+      # vendor bootstrapper dereferences $HOME for its staging dir, so give it
+      # an explicit one.
+      AGY_HOME=/root
+      ANTIGRAVITY_INSTALLER="https://antigravity.google/cli/install.sh"
+
+      log() { printf 'NIN-375: %s\n' "$*"; }
+
+      install_antigravity() {
+        # Idempotent path. A binary sitting in place is NOT proof of a healthy
+        # install: the review caught the previous `|| echo unknown` swallowing
+        # a broken binary. Re-assert ownership/permissions and prove it runs.
+        if [ -x "$AGY_BIN" ]; then
+          chown root:root "$AGY_BIN"
+          chmod 0755 "$AGY_BIN"
+          local existing
+          # Assign WITHOUT a pipe: piping into head would mask a non-zero exit
+          # from the binary (a mock that prints a version then exits 3 would
+          # otherwise look healthy).
+          existing="$("$AGY_BIN" --version 2>/dev/null)" || { echo "NIN-375: existing antigravity binary at $AGY_BIN exits non-zero" >&2; exit 1; }
+          existing="$(printf '%s\n' "$existing" | head -1)"
+          [ -n "$existing" ] || { echo "NIN-375: existing antigravity binary at $AGY_BIN is not runnable" >&2; exit 1; }
+          log "antigravity already installed: $existing"
+          return 0
+        fi
+        # No `local`: the EXIT trap dereferences this after the function ends.
+        tmp="$(mktemp)"
+        trap 'rm -f "${tmp:-}"' EXIT
+        # TLS-only, pinned host, redirects restricted to https as well. The
+        # bootstrapper itself is not hash-pinned (see the exception note at the
+        # top of this script); the payload it downloads IS checksum-verified
+        # against the vendor manifest, and the bootstrapper aborts on mismatch.
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+          --retry 5 --retry-delay 5 --connect-timeout 20 --max-time 600 \
+          -o "$tmp" "$ANTIGRAVITY_INSTALLER"
+        grep -q 'antigravity' "$tmp" || { echo "NIN-375: unexpected antigravity bootstrapper payload" >&2; exit 1; }
+        HOME="$AGY_HOME" bash "$tmp" --dir "$AGY_PREFIX"
+        [ -x "$AGY_BIN" ] || { echo "NIN-375: bootstrapper did not produce $AGY_BIN" >&2; exit 1; }
+        chown root:root "$AGY_BIN"
+        chmod 0755 "$AGY_BIN"
+        "$AGY_BIN" --version >/dev/null
+        log "antigravity installed: $("$AGY_BIN" --version | head -1)"
+      }
+
+      install_antigravity
+      log "default app layer complete"
 
   - mode: data
     path: /usr/local/sbin/nine-lima-runtime-finalizer
@@ -1669,6 +1764,10 @@ provision:
       fi
       printf 'OpenCode installed at latest: %s\n' "$OPENCODE_VERSION"
       tsc --version
+
+      # NIN-375: default app layer (e.g. Antigravity CLI). Runs before evidence
+      # so apps.txt/manifest capture the installed versions.
+      /usr/local/sbin/nine-lima-install-apps
 
       if [ -f /var/run/reboot-required ]; then
         echo "NIN-269 note: reboot required after build-time full-upgrade; no automatic reboot (D-004/D-010)" >&2
