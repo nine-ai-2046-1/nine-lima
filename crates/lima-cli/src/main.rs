@@ -1,16 +1,17 @@
-//! lima-cli v2 — Rust orchestration layer only (NIN-783, batch 1).
+//! lima-cli v2 — Rust orchestration layer only (NIN-783 batch 1,
+//! NIN-782 ephemeral clone/pull/destroy).
 //!
 //! Arg parsing, JSON envelope (`lima-cli/1`), exit codes and shell-outs
 //! live here. Hardened lifecycle logic stays in scripts/*.sh
 //! (create-vm.sh / start-vm.sh / verify-vm.sh / proxy.sh are called,
-//! never rewritten — owner decision 2026-12-20). Batch 1 implements the
-//! read-only verbs: doctor, schema, list, status, logs, health,
-//! wait-ready. Write/destructive verbs are batch 2 (see contract.json,
-//! `implemented: false`).
+//! never rewritten — owner decision 2026-12-20). Read-only verbs:
+//! doctor, schema, list, status, logs, health, wait-ready. Ephemeral
+//! verbs (NIN-782): clone-vm, pull, destroy. Other write verbs remain
+//! batch 2 (see contract.json, `implemented: false`).
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,6 +68,18 @@ struct Opts {
     dry_run: bool,      // accepted; no-op for read-only verbs
     yes: bool,          // accepted; destructive gate is batch 2
     health: bool,
+    timeout_set: bool,
+    stop_source: bool,
+    start: bool,
+    reauth: bool,
+    tailscale_key_file: Option<String>,
+    tailscale_key_stdin: bool,
+    force: bool,
+    allow_base: bool,
+    keep_tailscale: bool,
+    no_pull: bool,
+    confirm_name: Option<String>,
+    pull_specs: Vec<String>,
     stage: Option<String>,
     lines: usize,
     interval: u64,
@@ -140,12 +153,29 @@ struct RunOut {
 
 /// Run a command with argv (never a shell string) and a hard timeout.
 fn run_timeout(bin: &Path, args: &[&str], timeout: Duration) -> std::io::Result<RunOut> {
+    run_timeout_stdin(bin, args, timeout, None)
+}
+
+/// Like run_timeout, but optionally feeds bytes to the child's stdin.
+/// Used only for the Tailscale reauth key: the secret travels on stdin,
+/// never in argv, logs or the JSON envelope.
+fn run_timeout_stdin(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    stdin_data: Option<&[u8]>,
+) -> std::io::Result<RunOut> {
     let mut child = Command::new(bin)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data);
+        }
+    }
     let start = Instant::now();
     loop {
         match child.try_wait()? {
@@ -537,6 +567,507 @@ fn cmd_wait_ready(opts: &Opts) -> Outcome {
     }
 }
 
+// ---------------------------------------------------------------------------
+// NIN-782 ephemeral verbs: clone-vm / pull / destroy.
+//
+// Clone semantics (owner v2, 2026-12-20): restore the whole instance under
+// a new name. Storage, OpenCode context and gh/linear tokens travel with
+// the clone; there is NO identity reset and NO secret scrubbing. The only
+// divergence is Tailscale, via the one-shot first-boot --reauth narrow
+// gate (clone-source marker + nine_clone_reauth param, NeedsLogin/Stopped
+// only, logout before any new key, funnel/serve stay reset).
+// ---------------------------------------------------------------------------
+
+fn shared_home() -> PathBuf {
+    std::env::var_os("LIMA_CLI_SHARED_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("lima-shared"))
+}
+
+fn clone_source_marker(name: &str) -> PathBuf {
+    lima_home().join(name).join("nine-lima-clone-source")
+}
+
+fn shared_clone_marker(name: &str) -> PathBuf {
+    shared_home().join(".instances").join(format!("{name}.clone-source"))
+}
+
+fn base_marker(name: &str) -> PathBuf {
+    lima_home().join(name).join("nine-lima-base")
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Run limactl argv; map timeout/entitlement/non-zero to an Outcome error.
+/// `redact` (the reauth key) is scrubbed from any surfaced stderr.
+fn limactl_run(
+    _opts: &Opts,
+    args: &[&str],
+    timeout_secs: u64,
+    stdin_data: Option<&[u8]>,
+    redact: Option<&str>,
+) -> Result<RunOut, Outcome> {
+    let limactl = find_limactl().ok_or_else(|| {
+        Outcome::err(exit::PRECONDITION, "limactl not found; run lima-cli setup")
+    })?;
+    let out = run_timeout_stdin(
+        &limactl,
+        args,
+        Duration::from_secs(timeout_secs.max(1)),
+        stdin_data,
+    )
+    .map_err(|e| Outcome::err(exit::OUTCOME_UNKNOWN, format!("limactl {} failed: {e}", args[0])))?;
+    if out.timed_out {
+        return Err(Outcome::err(
+            exit::TIMEOUT,
+            format!("limactl {} timed out after {timeout_secs}s", args[0]),
+        ));
+    }
+    if out.code != Some(0) {
+        if entitlement_error(&out.stderr) {
+            return Err(Outcome::err(
+                exit::NO_VIRTUALIZATION_ENTITLEMENT,
+                "no virtualization entitlement (VZErrorDomain); run from Terminal/host runner",
+            ));
+        }
+        let mut detail = out.stderr.trim().to_string();
+        if let Some(secret) = redact {
+            if !secret.is_empty() {
+                detail = detail.replace(secret, "<redacted>");
+            }
+        }
+        detail.truncate(500);
+        return Err(Outcome::err(
+            exit::OUTCOME_UNKNOWN,
+            format!("limactl {} exited {:?}: {}", args[0], out.code, detail),
+        ));
+    }
+    Ok(out)
+}
+
+/// Confirmation gate: --yes/--force/--confirm-name bypass; otherwise an
+/// interactive TTY prompt; non-interactive without a bypass is refused.
+fn confirm(opts: &Opts, name: &str, action: &str) -> Result<(), Outcome> {
+    if opts.yes || opts.force || opts.confirm_name.as_deref() == Some(name) {
+        return Ok(());
+    }
+    if let Some(given) = &opts.confirm_name {
+        return Err(Outcome::err(
+            exit::VALIDATION,
+            format!("--confirm-name '{given}' does not match '{name}'; refusing to {action}"),
+        ));
+    }
+    if std::io::stdin().is_terminal() && !opts.json {
+        eprint!("{action} '{name}'? type the VM name to confirm: ");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if line.trim() == name {
+            return Ok(());
+        }
+        return Err(Outcome::err(exit::PRECONDITION, format!("confirmation did not match '{name}'; aborted")));
+    }
+    Err(Outcome::err(
+        exit::PRECONDITION,
+        format!("refusing to {action} '{name}' non-interactively; pass --confirm-name {name} (or --yes)"),
+    ))
+}
+
+fn read_reauth_key(opts: &Opts) -> Result<Option<String>, Outcome> {
+    if opts.tailscale_key_file.is_some() && opts.tailscale_key_stdin {
+        return Err(Outcome::err(
+            exit::USAGE,
+            "--tailscale-auth-key-file and --tailscale-auth-key-stdin are mutually exclusive",
+        ));
+    }
+    let raw = if let Some(path) = &opts.tailscale_key_file {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(Outcome::err(
+                        exit::SECURITY_REFUSED,
+                        format!("tailscale key file '{path}' is group/other accessible; chmod 600 it first"),
+                    ));
+                }
+            }
+        }
+        Some(std::fs::read_to_string(path).map_err(|e| {
+            Outcome::err(exit::NOT_FOUND, format!("cannot read tailscale key file '{path}': {e}"))
+        })?)
+    } else if opts.tailscale_key_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).map_err(|e| {
+            Outcome::err(exit::OUTCOME_UNKNOWN, format!("reading tailscale key from stdin failed: {e}"))
+        })?;
+        Some(buf)
+    } else {
+        None
+    };
+    match raw {
+        None => Ok(None),
+        Some(text) => {
+            let key = text.trim().to_string();
+            if key.is_empty()
+                || key.len() > 4096
+                || !key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err(Outcome::err(
+                    exit::VALIDATION,
+                    "tailscale auth key is empty or has invalid characters (key redacted)",
+                ));
+            }
+            Ok(Some(key))
+        }
+    }
+}
+
+fn cmd_clone_vm(opts: &Opts) -> Outcome {
+    let (src, dst) = match (opts.positional.first(), opts.positional.get(1)) {
+        (Some(s), Some(d)) if opts.positional.len() == 2 => (s.clone(), d.clone()),
+        _ => return Outcome::err(exit::USAGE, "clone-vm requires SRC DST"),
+    };
+    if src.is_empty() || dst.is_empty() {
+        return Outcome::err(exit::VALIDATION, "warning: empty VM name; clone-vm SRC DST needs two non-empty names");
+    }
+    if src == dst {
+        return Outcome::err(
+            exit::VALIDATION,
+            format!("warning: SRC and DST are both '{src}'; refusing to clone a VM onto itself, pick a new DST name"),
+        );
+    }
+    for name in [&src, &dst] {
+        if !valid_vm_name(name) {
+            return Outcome::err(exit::VALIDATION, format!("invalid VM name '{name}' (letters/digits/-/_ , max 64)"));
+        }
+    }
+    if (opts.tailscale_key_file.is_some() || opts.tailscale_key_stdin) && !opts.reauth {
+        return Outcome::err(exit::USAGE, "a tailscale key requires --reauth (clone first-boot narrow gate)");
+    }
+    let key = match read_reauth_key(opts) {
+        Ok(k) => k,
+        Err(o) => return o,
+    };
+    // Single preflight list; no automatic collision hunting (owner v2).
+    let instances = match list_instances(opts) {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    let source = match instances.iter().find(|i| i.name == src) {
+        Some(i) => i.clone(),
+        None => {
+            return Outcome::err(
+                exit::NOT_FOUND,
+                format!("source VM '{src}' not found; run lima-cli list and pick an existing SRC"),
+            )
+        }
+    };
+    if instances.iter().any(|i| i.name == dst) {
+        return Outcome::err(
+            exit::PRECONDITION,
+            format!("destination '{dst}' already exists; refusing to overwrite, pick another DST name (lima-cli list)"),
+        );
+    }
+    let start = opts.start || opts.reauth;
+    let mut planned = vec![format!("limactl clone {src} {dst}")];
+    if source.status == "Running" {
+        if !opts.stop_source {
+            return Outcome::err(
+                exit::PRECONDITION,
+                format!("source '{src}' is Running; Lima cannot clone a running VM. Stop it first or pass --stop-source"),
+            );
+        }
+        planned.insert(0, format!("limactl stop {src}"));
+    }
+    if start {
+        planned.push(if opts.reauth {
+            format!("limactl start {dst} --set .param.nine_clone_reauth=true")
+        } else {
+            format!("limactl start {dst}")
+        });
+    }
+    if opts.dry_run {
+        return Outcome::ok(
+            json!({"source": src, "destination": dst, "dry_run": true, "planned": planned}),
+            format!("dry-run clone-vm {src} -> {dst}: {}", planned.join("; ")),
+        );
+    }
+    let mut stopped_source = false;
+    if source.status == "Running" {
+        if let Err(o) = confirm(opts, &src, "stop source VM for cloning") {
+            return o;
+        }
+        if let Err(o) = limactl_run(opts, &["stop", &src], opts.timeout.max(60), None, None) {
+            return o;
+        }
+        stopped_source = true;
+    }
+    if let Err(o) = limactl_run(opts, &["clone", &src, &dst, "--tty=false"], opts.timeout.max(120), None, None) {
+        return o;
+    }
+    // One-shot reauth markers: canonical host marker in the instance dir
+    // (owner-approved path) plus a guest-visible twin on the read-only
+    // lima-shared mount (the guest cannot see ~/.lima/<name>). The guest
+    // root provision requires BOTH the param and the shared marker, and
+    // records consumption guest-side so a leftover marker cannot replay.
+    let marker_body = format!("source={src}\ndestination={dst}\ncloned_at_epoch={}\n", epoch_secs());
+    let marker = clone_source_marker(&dst);
+    let shared_marker = shared_clone_marker(&dst);
+    for path in [&marker, &shared_marker] {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(path, &marker_body) {
+            return Outcome::err_data(
+                exit::OUTCOME_UNKNOWN,
+                format!("clone created but writing clone-source marker {} failed: {e}", path.display()),
+                json!({"source": src, "destination": dst, "cloned": true, "started": false}),
+            );
+        }
+    }
+    let mut started = false;
+    let mut reauth_state = if opts.reauth { "pending-start" } else { "not-requested" };
+    if start {
+        let boot_timeout = if opts.timeout_set { opts.timeout } else { 1800 };
+        let start_args: Vec<&str> = if opts.reauth {
+            vec!["start", &dst, "--tty=false", "--set", ".param.nine_clone_reauth=true"]
+        } else {
+            vec!["start", &dst, "--tty=false"]
+        };
+        if let Err(o) = limactl_run(opts, &start_args, boot_timeout, None, key.as_deref()) {
+            let mut o = o;
+            o.data = json!({"source": src, "destination": dst, "cloned": true, "started": false,
+                            "reauth": {"requested": opts.reauth, "state": "start-failed"}});
+            return o;
+        }
+        started = true;
+        if opts.reauth {
+            match &key {
+                None => reauth_state = "pending-key",
+                Some(key) => {
+                    // Key on stdin only; argv carries no secret. The guest
+                    // helper re-checks pending+marker+BackendState itself.
+                    let handoff = limactl_run(
+                        opts,
+                        &["shell", &dst, "--", "sudo", "-n",
+                          "/usr/local/sbin/nine-lima-tailscale-auth", "--reauth"],
+                        opts.timeout.max(90),
+                        Some(key.as_bytes()),
+                        Some(key),
+                    );
+                    match handoff {
+                        Ok(_) => {
+                            reauth_state = "done";
+                            let _ = std::fs::remove_file(&marker);
+                            let _ = std::fs::remove_file(&shared_marker);
+                        }
+                        Err(o) => {
+                            let mut o = o;
+                            o.data = json!({"source": src, "destination": dst, "cloned": true,
+                                            "started": true,
+                                            "reauth": {"requested": true, "state": "key-handoff-failed",
+                                                       "note": "markers retained; guest may be NeedsLogin after logout"}});
+                            return o;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let data = json!({
+        "source": src, "destination": dst, "source_status": source.status,
+        "stopped_source": stopped_source, "cloned": true, "started": started,
+        "clone_source_marker": marker.display().to_string(),
+        "reauth": {"requested": opts.reauth, "state": reauth_state},
+        "identity": "restored-as-is (storage/OpenCode/gh/linear kept; no identity reset)",
+    });
+    let human = format!(
+        "cloned {src} -> {dst}{} (reauth: {reauth_state}); storage and logins kept, Tailscale is the only divergence",
+        if started { ", started" } else { "" }
+    );
+    Outcome::ok(data, human)
+}
+
+fn valid_guest_path(path: &str) -> bool {
+    !path.is_empty()
+        && (path.starts_with('/') || path.starts_with("~/"))
+        && !path.contains('\n')
+        && !path.split('/').any(|part| part == "..")
+}
+
+fn pull_one(opts: &Opts, name: &str, guest: &str, host: &str) -> Result<Value, Outcome> {
+    if !valid_guest_path(guest) {
+        return Err(Outcome::err(
+            exit::VALIDATION,
+            format!("invalid guest path '{guest}' (absolute or ~/..., no ..)"),
+        ));
+    }
+    let host_path = Path::new(host);
+    if host_path.exists() && !opts.force {
+        return Err(Outcome::err(
+            exit::PRECONDITION,
+            format!("host path '{host}' already exists; refusing to overwrite (pass --force to replace)"),
+        ));
+    }
+    if let Some(parent) = host_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Outcome::err(exit::OUTCOME_UNKNOWN, format!("cannot create host dir {}: {e}", parent.display()))
+            })?;
+        }
+    }
+    let source = format!("{name}:{guest}");
+    limactl_run(opts, &["copy", "-r", &source, host], opts.timeout.max(300), None, None)?;
+    Ok(json!({"guest": guest, "host": host}))
+}
+
+fn cmd_pull(opts: &Opts) -> Outcome {
+    let name = match need_name(opts, "pull") { Ok(n) => n, Err(o) => return o };
+    let (guest, host) = match (opts.positional.get(1), opts.positional.get(2)) {
+        (Some(g), Some(h)) if opts.positional.len() == 3 => (g.clone(), h.clone()),
+        _ => return Outcome::err(exit::USAGE, "pull requires NAME GUEST_PATH HOST_PATH"),
+    };
+    match list_instances(opts) {
+        Ok(instances) => {
+            match instances.iter().find(|i| i.name == name) {
+                None => return Outcome::err(exit::NOT_FOUND, format!("VM '{name}' not found; see lima-cli list")),
+                Some(inst) if inst.status != "Running" => {
+                    return Outcome::err(
+                        exit::PRECONDITION,
+                        format!("VM '{name}' is {}; pull needs Running (limactl copy goes over SSH)", inst.status),
+                    )
+                }
+                _ => {}
+            }
+        }
+        Err(o) => return o,
+    }
+    if opts.dry_run {
+        return Outcome::ok(
+            json!({"name": name, "dry_run": true, "planned": [format!("limactl copy -r {name}:{guest} {host}")]}),
+            format!("dry-run pull {name}:{guest} -> {host}"),
+        );
+    }
+    match pull_one(opts, &name, &guest, &host) {
+        Ok(pulled) => Outcome::ok(
+            json!({"name": name, "pulled": [pulled]}),
+            format!("pulled {name}:{guest} -> {host}"),
+        ),
+        Err(o) => o,
+    }
+}
+
+fn cmd_destroy(opts: &Opts) -> Outcome {
+    let name = match need_name(opts, "destroy") { Ok(n) => n, Err(o) => return o };
+    if opts.positional.len() != 1 {
+        return Outcome::err(exit::USAGE, "destroy requires exactly one NAME");
+    }
+    if opts.no_pull && !opts.pull_specs.is_empty() {
+        return Outcome::err(exit::USAGE, "--no-pull and --pull/--keep are mutually exclusive");
+    }
+    if !opts.no_pull && opts.pull_specs.is_empty() {
+        return Outcome::err(
+            exit::PRECONDITION,
+            "destroy would discard everything in the VM; pass --pull GUEST_PATH=HOST_PATH (repeatable) to keep results, or --no-pull to confirm discarding",
+        );
+    }
+    let instances = match list_instances(opts) {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    let inst = match instances.iter().find(|i| i.name == name) {
+        Some(i) => i.clone(),
+        None => return Outcome::err(exit::NOT_FOUND, format!("VM '{name}' not found; see lima-cli list")),
+    };
+    if base_marker(&name).exists() && !opts.allow_base {
+        return Outcome::err(
+            exit::SECURITY_REFUSED,
+            format!("'{name}' carries the nine-lima-base marker (ephemeral mother); refusing to destroy without --allow-base"),
+        );
+    }
+    if inst.status != "Running" && !opts.keep_tailscale {
+        return Outcome::err(
+            exit::PRECONDITION,
+            format!("VM '{name}' is {}; tailscale logout needs a running guest. Start it first, or pass --keep-tailscale to accept a possible dead tailnet node", inst.status),
+        );
+    }
+    let mut pulls: Vec<(String, String)> = Vec::new();
+    for spec in &opts.pull_specs {
+        match spec.split_once('=') {
+            Some((g, h)) if valid_guest_path(g) && !h.is_empty() => pulls.push((g.to_string(), h.to_string())),
+            _ => {
+                return Outcome::err(
+                    exit::VALIDATION,
+                    format!("invalid --pull '{spec}' (want GUEST_PATH=HOST_PATH, guest absolute or ~/...)"),
+                )
+            }
+        }
+    }
+    if opts.dry_run {
+        let mut planned: Vec<String> = pulls.iter().map(|(g, h)| format!("limactl copy -r {name}:{g} {h}")).collect();
+        if !opts.keep_tailscale {
+            planned.push(format!("limactl shell {name} -- tailscale logout"));
+        }
+        planned.push(format!("limactl delete {name}"));
+        return Outcome::ok(
+            json!({"name": name, "dry_run": true, "planned": planned}),
+            format!("dry-run destroy {name}: {}", planned.join("; ")),
+        );
+    }
+    if let Err(o) = confirm(opts, &name, "destroy VM") {
+        return o;
+    }
+    // 1) Pull results out before anything destructive.
+    let mut pulled = Vec::new();
+    for (guest, host) in &pulls {
+        match pull_one(opts, &name, guest, host) {
+            Ok(v) => pulled.push(v),
+            Err(o) => return o,
+        }
+    }
+    // 2) Tailscale logout so no dead node stays on the tailnet.
+    let mut tailscale = "kept";
+    if !opts.keep_tailscale {
+        match limactl_run(opts, &["shell", &name, "--", "tailscale", "logout"], opts.timeout.max(60), None, None) {
+            Ok(_) => tailscale = "logged-out",
+            Err(o) => {
+                let msg = o.error.as_ref()
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
+                if msg.contains("not logged in") || msg.contains("needslogin") {
+                    tailscale = "already-logged-out";
+                } else {
+                    let mut o = o;
+                    o.data = json!({"name": name, "destroyed": false, "pulled": pulled,
+                                    "tailscale": "logout-failed",
+                                    "note": "destroy aborted; fix logout or pass --keep-tailscale"});
+                    return o;
+                }
+            }
+        }
+    }
+    // 3) Stop (if needed) and delete.
+    if inst.status == "Running" {
+        if let Err(o) = limactl_run(opts, &["stop", &name], opts.timeout.max(60), None, None) {
+            return o;
+        }
+    }
+    if let Err(o) = limactl_run(opts, &["delete", "--tty=false", &name], opts.timeout.max(120), None, None) {
+        return o;
+    }
+    let _ = std::fs::remove_file(shared_clone_marker(&name));
+    Outcome::ok(
+        json!({"name": name, "destroyed": true, "pulled": pulled, "tailscale": tailscale,
+               "base_marker": base_marker(&name).exists()}),
+        format!("destroyed {name} (pulled {} path(s), tailscale: {tailscale})", pulled.len()),
+    )
+}
+
+
 fn parse_args(args: &[String]) -> Result<(String, Opts), Outcome> {
     // Secret / security-field guardrail first, before any dispatch.
     for a in args {
@@ -594,6 +1125,7 @@ fn parse_args(args: &[String]) -> Result<(String, Opts), Outcome> {
                     Outcome::err(exit::USAGE, "--timeout requires SECONDS (integer)")
                 })?;
                 timeout_set = true;
+                opts.timeout_set = true;
             }
             "--lock-timeout" => {
                 let v = take_val(&opts, &mut i)?;
@@ -614,6 +1146,20 @@ fn parse_args(args: &[String]) -> Result<(String, Opts), Outcome> {
                 })?;
             }
             "--stage" => opts.stage = Some(take_val(&opts, &mut i)?),
+            "--stop-source" => opts.stop_source = true,
+            "--start" => opts.start = true,
+            "--reauth" => opts.reauth = true,
+            "--tailscale-auth-key-file" => opts.tailscale_key_file = Some(take_val(&opts, &mut i)?),
+            "--tailscale-auth-key-stdin" => opts.tailscale_key_stdin = true,
+            "--force" => opts.force = true,
+            "--allow-base" => opts.allow_base = true,
+            "--keep-tailscale" => opts.keep_tailscale = true,
+            "--no-pull" => opts.no_pull = true,
+            "--confirm-name" => opts.confirm_name = Some(take_val(&opts, &mut i)?),
+            "--pull" | "--keep" => {
+                let v = take_val(&opts, &mut i)?;
+                opts.pull_specs.push(v);
+            }
             "--help" | "-h" => {
                 if verb.is_none() {
                     verb = Some("help".into());
@@ -640,7 +1186,7 @@ fn parse_args(args: &[String]) -> Result<(String, Opts), Outcome> {
 }
 
 const HELP: &str = "\
-lima-cli v2 (Rust orchestration layer, batch 1 read-only verbs)
+lima-cli v2 (Rust orchestration layer)
 usage: lima-cli [--json] <verb> [args]
   doctor                     host checks (limactl/ruby/ssh)
   schema                     print lima-cli/1 machine contract
@@ -649,6 +1195,11 @@ usage: lima-cli [--json] <verb> [args]
   logs NAME [--stage S] [--lines N]
   health NAME                guest nine-lima-health (2-5s, read-only)
   wait-ready NAME [--timeout S] [--interval S]
+  clone-vm SRC DST [--stop-source] [--start] [--reauth
+           [--tailscale-auth-key-file F | --tailscale-auth-key-stdin]]
+  pull NAME GUEST_PATH HOST_PATH [--force]
+  destroy NAME (--pull GUEST=HOST ... | --no-pull)
+           [--confirm-name NAME | --yes] [--allow-base] [--keep-tailscale]
 global: --json --quiet --timeout S --lock-timeout S --dry-run --yes --version
 exit: 0 OK 2 USAGE 3 PRECONDITION 4 NOT_FOUND 5 VALIDATION 6 LOCKED
       7 TIMEOUT 8 OUTCOME_UNKNOWN 9 UNSUPPORTED 10 NETWORK
@@ -669,6 +1220,9 @@ fn main() {
                 "logs" => cmd_logs(&opts),
                 "health" => cmd_health(&opts),
                 "wait-ready" => cmd_wait_ready(&opts),
+                "clone-vm" => cmd_clone_vm(&opts),
+                "pull" => cmd_pull(&opts),
+                "destroy" => cmd_destroy(&opts),
                 "version" => Outcome::ok(
                     json!({"version": VERSION}),
                     format!("lima-cli {VERSION} (rust orchestration, batch 1)"),
@@ -676,7 +1230,7 @@ fn main() {
                 "help" => Outcome::ok(json!({"help": HELP}), HELP.to_string()),
                 other => Outcome::err(
                     exit::USAGE,
-                    format!("unknown or not-yet-implemented verb '{other}' (batch 1: doctor/schema/list/status/logs/health/wait-ready)"),
+                    format!("unknown or not-yet-implemented verb '{other}' (doctor/schema/list/status/logs/health/wait-ready/clone-vm/pull/destroy)"),
                 ),
             };
             let (j, q) = (opts.json, opts.quiet);

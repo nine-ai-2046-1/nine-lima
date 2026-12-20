@@ -31,6 +31,14 @@
 
 minimumLimaVersion: 2.0.0
 
+# NIN-782: one-shot clone first-boot Tailscale reauth gate. Default closed;
+# only `lima-cli clone-vm --reauth` sets it true for the clone's first start
+# (limactl start --set '.param.nine_clone_reauth=true'). The guest root
+# provision additionally requires the clone-source marker, so this param
+# alone never opens reauth on a general finalized VM.
+param:
+  nine_clone_reauth: "false"
+
 # 1. 基礎映像：官方 Canonical 雲映像，受官方簽名認證
 base:
   - template:_images/ubuntu
@@ -399,7 +407,22 @@ provision:
       set -euo pipefail
       umask 077
 
-      if [ -e /var/lib/nine-lima/runtime-finalized ]; then
+      # NIN-782 reauth narrow gate: a clone's first boot may inject ONE new
+      # key, and only when root provision already consumed the clone-source
+      # marker + nine_clone_reauth param and left the pending file (after
+      # tailscale logout). Every other finalized VM keeps refusing below.
+      REAUTH=0
+      if [ "${1:-}" = "--reauth" ]; then
+        REAUTH=1
+        MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
+        VM_NAME="$(hostname)"; VM_NAME="${VM_NAME#lima-}"
+        if [ ! -e /var/lib/nine-lima/clone-reauth-pending ] \
+          || [ -z "$MOUNT_PT" ] \
+          || [ ! -f "$MOUNT_PT/.instances/$VM_NAME.clone-source" ]; then
+          echo "NIN-782: reauth refused (no clone first-boot pending state)" >&2
+          exit 1
+        fi
+      elif [ -e /var/lib/nine-lima/runtime-finalized ]; then
         echo "NIN-268: finalized VM refuses Tailscale key injection; recreate the VM or supply the key on its first create" >&2
         exit 1
       fi
@@ -434,7 +457,17 @@ provision:
       # Supplying a key to an already-running node must not re-authenticate or
       # consume a one-time key. The key is still destroyed by the trap.
       STATE="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))' 2>/dev/null || true)"
-      if [ "$STATE" = "Running" ]; then
+      if [ "$REAUTH" = 1 ]; then
+        # Narrow gate: only NeedsLogin/Stopped may take the new key.
+        # Running would silently steal the inherited node identity.
+        case "$STATE" in
+          NeedsLogin|Stopped) ;;
+          *)
+            echo "NIN-782: reauth refused in BackendState=$STATE (only NeedsLogin/Stopped)" >&2
+            exit 1
+            ;;
+        esac
+      elif [ "$STATE" = "Running" ]; then
         echo "NIN-266: Tailscale is already authenticated/running; supplied key discarded"
         exit 0
       fi
@@ -452,6 +485,10 @@ provision:
       # configuration. Reconcile immediately before reporting success so a
       # stored public endpoint is not allowed to resume after a keyed login.
       /usr/local/sbin/nine-lima-tailscale-no-public
+      if [ "$REAUTH" = 1 ]; then
+        rm -f /var/lib/nine-lima/clone-reauth-pending
+        echo "NIN-782: clone reauth complete; pending state cleared (one-shot)"
+      fi
       echo "NIN-266: Tailscale authenticated and running"
 
   # --- Stage B.6: data — OpenCode managed service and tailnet access gateway ---
@@ -1629,6 +1666,49 @@ provision:
       # apt config; waits for functional tunnel when present; hard-fails
       # anti-leak on broken path / missing marker), THEN apt on that path.
       /usr/local/sbin/nine-lima-proxy-converge
+
+      # NIN-782 clone first-boot reauth (one-shot narrow gate): only when
+      # the nine_clone_reauth param is true AND the host wrote this VM's
+      # clone-source marker on the read-only lima-shared mount. Logs out
+      # the inherited Tailscale identity, records pending+consumed, and
+      # leaves key injection to nine-lima-tailscale-auth --reauth (stdin
+      # only). Param without marker = refuse; consumed = param leftover,
+      # skip. Running state refuses (would steal the source node).
+      if [ "${PARAM_NINE_CLONE_REAUTH:-false}" = "true" ]; then
+        MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
+        VM_NAME="$(hostname)"; VM_NAME="${VM_NAME#lima-}"
+        CLONE_MARKER="$MOUNT_PT/.instances/$VM_NAME.clone-source"
+        if [ -e /var/lib/nine-lima/clone-reauth-consumed ]; then
+          echo "NIN-782: clone reauth already consumed; ignoring leftover param"
+        elif [ -z "$MOUNT_PT" ] || [ ! -f "$CLONE_MARKER" ]; then
+          echo "NIN-782: nine_clone_reauth=true without clone-source marker; refusing reauth" >&2
+          exit 1
+        else
+          TS_STATE="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState", "unknown"))' 2>/dev/null || true)"
+          case "$TS_STATE" in
+            Running)
+              echo "NIN-782: reauth refused while Tailscale Running (inherited node would be stolen)" >&2
+              exit 1
+              ;;
+            Stopped)
+              tailscale logout
+              echo "NIN-782: inherited Tailscale identity logged out"
+              ;;
+            NeedsLogin)
+              echo "NIN-782: Tailscale already NeedsLogin; no inherited node to clear"
+              ;;
+            *)
+              echo "NIN-782: reauth refused in unknown BackendState=$TS_STATE" >&2
+              exit 1
+              ;;
+          esac
+          mkdir -p /var/lib/nine-lima
+          : > /var/lib/nine-lima/clone-reauth-pending
+          : > /var/lib/nine-lima/clone-reauth-consumed
+          chmod 0600 /var/lib/nine-lima/clone-reauth-pending /var/lib/nine-lima/clone-reauth-consumed
+          echo "NIN-782: clone reauth pending key injection (one-shot)"
+        fi
+      fi
 
       # NIN-266: install from Tailscale's signed official apt repository.
       # The release key is fetched once over TLS; package metadata and
