@@ -68,6 +68,12 @@ lima-cli — 加固 Lima VM 一鍵開箱（nine-lima）
                      instance lima.yaml). No name = host-wide; a name = L1 + that VM.
                      Exit 0 = clean, 1 = drift, 2 = usage error. Never writes anything.
   lima-cli proxy [cmd] [name]          NIN-273 proxy 窄路管理（host 側）
+  lima-cli doctor|schema [--json]      NIN-783 v2 machine contract（Rust 編排層）
+  lima-cli status NAME [--json] [--health]
+  lima-cli health NAME [--json]        guest nine-lima-health（唯讀；≠ verify-vm）
+  lima-cli wait-ready NAME [--json] [--timeout S]
+  lima-cli logs NAME [--json] [--stage S] [--lines N]
+  lima-cli list --json|--health        v2 list（無 flag 時仍薄轉 limactl list）
   lima-cli version                     版本
   lima-cli help                        本說明
 
@@ -158,6 +164,37 @@ thin_has_instance() {
 
 cmd="${1:-help}"
 [ $# -gt 0 ] && shift || true
+
+
+# NIN-783 batch 1: new read-only v2 verbs delegate to the Rust
+# orchestration binary (lima-cli-rs). Existing verbs above/below keep
+# their exact semantics; `list` only delegates with --json/--health.
+rust_bin() {
+  local c
+  for c in "${LIMA_CLI_RUST_BIN:-}" "$CLI_HOME/bin/lima-cli-rs" \
+           "$HOME/.local/bin/lima-cli-rs" \
+           "$CLI_HOME/crates/lima-cli/target/release/lima-cli" \
+           "$CLI_HOME/crates/lima-cli/target/debug/lima-cli"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then printf '%s' "$c"; return 0; fi
+  done
+  return 1
+}
+case "$cmd" in
+  doctor|schema|status|health|wait-ready|logs)
+    if bin_rust="$(rust_bin)"; then exec "$bin_rust" "$cmd" "$@"; fi
+    echo "lima-cli: Rust 編排層未部署（lima-cli-rs 唔見）。跑 build-and-deploy.sh（需 cargo）或 cargo build --release --manifest-path crates/lima-cli/Cargo.toml" >&2
+    exit 3
+    ;;
+  list)
+    for _a in "$@"; do
+      if [ "$_a" = "--json" ] || [ "$_a" = "--health" ]; then
+        if bin_rust="$(rust_bin)"; then exec "$bin_rust" list "$@"; fi
+        echo "lima-cli: Rust 編排層未部署（lima-cli-rs 唔見）" >&2
+        exit 3
+      fi
+    done
+    ;;
+esac
 
 case "$cmd" in
   setup)

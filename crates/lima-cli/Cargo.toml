@@ -1,0 +1,17 @@
+[package]
+name = "lima-cli"
+version = "2.0.0-alpha.1"
+edition = "2021"
+description = "nine-lima CLI v2 orchestration layer (NIN-783 batch 1: read-only machine contract verbs)"
+license = "MIT"
+
+[[bin]]
+name = "lima-cli"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 2

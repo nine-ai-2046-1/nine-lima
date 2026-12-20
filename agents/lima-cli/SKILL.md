@@ -57,3 +57,13 @@ description: Use when the user wants to create, set up, start, stop, shell, list
 - VM 狀態：`lima-cli list`；停止：`lima-cli stop <名>`；進入：`lima-cli shell <名>`；刪除：`lima-cli remove <名>`（必須寫名）。政策啟動：`lima-cli start-vm <名> [--proxy <port>]`。`lima-cli start` ≠ `start-vm`。官方 `lima stop` 唔會停 VM
 - Guest 內：`cloud-init status`、`sudo tail -50 /var/log/cloud-init-output.log`
 - 指南全套：`~/lima-shared/nine-lima/guides/`（Mac 同 VM 入面都見到，唯讀），由 `toc.md` 開始
+
+## v2 machine contract（NIN-783 batch 1，agent 用）
+
+- 新唯讀 verb（Rust 編排層）：`lima-cli doctor --json`、`lima-cli schema --json`、`lima-cli list --json [--health]`、`lima-cli status NAME --json [--health]`、`lima-cli logs NAME --json [--stage S] [--lines N]`、`lima-cli health NAME --json`、`lima-cli wait-ready NAME --json [--timeout S] [--interval S]`
+- Agent 一律加 `--json`：stdout 係單一 `lima-cli/1` envelope（`schema/ok/command/exit_code/data/error/duration_ms`），唔好 parse 人類文字；契約全文睇 `agents/lima-cli/contract.json` 或 `lima-cli schema --json`（兩者一致，有測試守住）
+- Exit code 要引用，唔好一律當失敗重試：`0` OK、`2` USAGE、`3` PRECONDITION、`4` NOT_FOUND、`5` VALIDATION、`7` TIMEOUT、`8` OUTCOME_UNKNOWN、`9` UNSUPPORTED（舊 VM 無 health script）、`11` NO_VIRTUALIZATION_ENTITLEMENT（唔好無限重試，走 Terminal/host runner）、`12` SECURITY_REFUSED、`13` HEALTH_WARN（ok 仍 true）、`14` HEALTH_FAIL
+- **health vs verify 分家**：`health` 係 guest 內 2–5 秒唯讀「用唔用得」；`verify-vm` 係 host 側分鐘級安全邊界 gate。**health PASS ≠ 安全驗證通過**；要安全結論必須跑 verify。日常等開機用 `wait-ready`（等 health ok），唔好 sleep 猜
+- `list`/`status` 預設唔跑 health（保持快）；要摘要先加 `--health`
+- 幾時拒絕：要求加 mount / port forward / 改 network / `--set` 安全欄位 / guest 內 sudo / secret 放 argv（`--tailscale-auth-key` 會被拒，用 `-file`/`-stdin`）——全部拒絕，唔准用 raw `limactl` 繞過 lima-cli
+- 未實作 verb（contract 入面 `implemented: false`，例如 destroy/clone-vm/exec）唔好扮有得用；batch 2 先落地
