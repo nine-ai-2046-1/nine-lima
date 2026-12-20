@@ -57,3 +57,9 @@ description: Use when the user wants to create, set up, start, stop, shell, list
 - VM 狀態：`lima-cli list`；停止：`lima-cli stop <名>`；進入：`lima-cli shell <名>`；刪除：`lima-cli remove <名>`（必須寫名）。政策啟動：`lima-cli start-vm <名> [--proxy <port>]`。`lima-cli start` ≠ `start-vm`。官方 `lima stop` 唔會停 VM
 - Guest 內：`cloud-init status`、`sudo tail -50 /var/log/cloud-init-output.log`
 - 指南全套：`~/lima-shared/nine-lima/guides/`（Mac 同 VM 入面都見到，唯讀），由 `toc.md` 開始
+
+## Fast vs full start（NIN-781）
+
+- 默認（唔加 flag）／`--converge`：每次 boot 全收斂 — template 改咗、toolchain 要更新、新 base VM 晉升前、或者唔肯定狀態時用呢個；新 base 晉升前必須 full verify。
+- `--fast-start`（只限 `start-vm`，opt-in）：已知 template/epoch/toolchain 冇變、上一輪 health `ok=true`、想快啲入返同一部 VM 先用。四項證據（template sha256、provision epoch、lockfile/`npm ls -g` hash、上一輪 health ok）缺一自動 fallback 全收斂並講明原因，唔會 silent skip；skip 後 health 唔過會自動 full converge 一次。`create-vm --fast-start` 係 usage error。
+- `lima-cli list --health`：顯示每部 VM 嘅 `health_ok` 同 `freshness_age`（health 未落地時明寫 unavailable/unknown）。

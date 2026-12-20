@@ -383,3 +383,45 @@ from the template on every `create-vm`, and would show as template drift);
 <feature>` spelling).
 
 **Related:** NIN-530, NIN-275, NIN-273, D-004, D-005, D-013.
+
+## D-015 — 2026-12-20 — Opt-in `--fast-start` provision epoch gate (NIN-781)
+
+**Decision:** 默認全收斂；`--fast-start` 在四項證據齊全時可跳過，並以
+health 為 gate；新 base VM 晉升前仍須 full verify. Default boot behaviour
+is unchanged: every boot full-converges (D-010/NIN-269) unless the operator
+explicitly passes `start-vm --fast-start`. `--converge` always forces the
+full path. `create-vm --fast-start` is a usage error (a new VM has no epoch
+record).
+
+Skip is allowed only when ALL four host-anchored evidences match the per-VM
+epoch record (`~/lima-shared/.instances/<vm>.epoch`, beside the D-014
+markers; guest manifest/evidence is only a claim): (1) `templates/hardened.yaml`
+sha256 equals the base-build record, (2) provision epoch matches, (3)
+toolchain lockfile hash and `npm ls -g --depth=0` hash match, (4) previous
+`nine-lima-health --json` recorded `ok=true`. Any miss — including health
+unavailable because NIN-783 has not landed — falls back to full converge
+loudly, with the reason in evidence (`fast_start=full reason=fast-start-fallback:…`).
+There is no silent skip: evidence always carries
+`fast_start=skipped reason=… epoch=…` or the full equivalent, plus
+`built_at`, `apt_index_age`, `apt_pending` with its basis
+(`post-dist-upgrade-simulation` vs `stale-index-simulation`), epoch and
+lockfile hash; unknown is written as `unknown`, never 0.
+
+Proxy converge always runs first and security-posture checks (nftables,
+finalized marker, sudoers) always run, in both modes; evidence and the
+finalizer always run; `verify-vm` remains independent and is never skipped
+as a selling point. After a skip, `nine-lima-health --json` must pass before
+ready; health failure triggers exactly one automatic full converge.
+`freshness_age` is consumed/displayed from health and `lima-cli list
+--health` (health itself is NIN-783; this card adds no health prototype).
+
+**Supersede scope:** this supersedes D-010/NIN-269 only for the explicit
+per-start `--fast-start` opt-in path above. D-010 otherwise stands: default
+full convergence, security-only unattended APT, no automatic reboot, and a
+new base VM must still pass full verify before promotion. Not approved and
+not landed here: age hard thresholds, graded freshness exit codes, clone
+registry transfer, and clone-vm itself (S3) — the gate is clone-ready only
+in that a future clone tool writes a new host record for the clone name
+(with `base_vm=`); a copied record without host binding falls back.
+
+**Related:** NIN-781, NIN-780, NIN-783, D-010, NIN-269, D-014, NIN-291.

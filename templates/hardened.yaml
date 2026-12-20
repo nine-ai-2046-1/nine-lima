@@ -903,8 +903,25 @@ provision:
         printf 'os_pretty_name=%s\n' "${PRETTY_NAME:-unknown}"
       } > "$OUT/policy.txt"
 
-      PENDING="$(apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | awk '/^(Inst|Remv|Conf) / { n++ } END { print n+0 }')"
+            PENDING="$(apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | awk '/^(Inst|Remv|Conf) / { n++ } END { print n+0 }')"
       HELD="$(apt-mark showhold 2>/dev/null | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')"
+      # NIN-781: provision mode/epoch from guest state written by Stage C
+      # (claim only; host epoch record is authoritative). Same field set in
+      # full and fast modes; unknown is written as unknown, never 0.
+      PROV_MODE="$(sed -n 's/^mode=//p' /var/lib/nine-lima/provision-state 2>/dev/null | head -n1)"; [ -n "$PROV_MODE" ] || PROV_MODE=full
+      PROV_EPOCH="$(sed -n 's/^epoch=//p' /var/lib/nine-lima/provision-state 2>/dev/null | head -n1)"; [ -n "$PROV_EPOCH" ] || PROV_EPOCH=unknown
+      PROV_TEMPLATE_SHA="$(sed -n 's/^template_sha256=//p' /var/lib/nine-lima/provision-state 2>/dev/null | head -n1)"; [ -n "$PROV_TEMPLATE_SHA" ] || PROV_TEMPLATE_SHA=unknown
+      PROV_REASON="$(sed -n 's/^reason=//p' /var/lib/nine-lima/provision-state 2>/dev/null | head -n1)"; [ -n "$PROV_REASON" ] || PROV_REASON=unknown
+      BUILT_AT="$(sed -n 's/^built_at=//p' /var/lib/nine-lima/provision-state 2>/dev/null | head -n1)"; [ -n "$BUILT_AT" ] || BUILT_AT=unknown
+      if [ "$PROV_MODE" = fast ]; then APT_PENDING_BASIS=stale-index-simulation; else APT_PENDING_BASIS=post-dist-upgrade-simulation; fi
+      APT_INDEX_AGE=unknown
+      for _stamp in /var/lib/apt/periodic/update-success-stamp /var/lib/apt/lists; do
+        if [ -e "$_stamp" ]; then APT_INDEX_AGE=$(( $(date +%s) - $(stat -c %Y "$_stamp") )); break; fi
+      done
+      LOCKFILE_SHA=unknown
+      if [ -f /opt/linear-cli/package-lock.json ]; then LOCKFILE_SHA="$(sha256sum /opt/linear-cli/package-lock.json | awk '{print $1}')"; fi
+      NPM_GLOBAL_SHA=unknown
+      if command -v npm >/dev/null 2>&1; then NPM_GLOBAL_SHA="$(npm ls -g --depth=0 --json 2>/dev/null | sha256sum | awk '{print $1}')"; fi
       DRY_OUTPUT="$OUT/unattended-dry-run.txt"
       unattended-upgrade --dry-run --debug > "$DRY_OUTPUT" 2>&1
       DRY_ACTIONS="$(grep -Ec '^Packages that will be (upgraded|installed):' "$DRY_OUTPUT" || true)"
@@ -918,16 +935,23 @@ provision:
       if [ "$SKIP_OPENCODE" -eq 1 ]; then
         OPENCODE_INSTALLED="skipped"
         OPENCODE_LATEST="skipped"
+      elif [ "$PROV_MODE" = fast ]; then
+        OPENCODE_INSTALLED="$(opencode --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//')"; [ -n "$OPENCODE_INSTALLED" ] || OPENCODE_INSTALLED=unknown
+        OPENCODE_LATEST="unknown"
       else
         OPENCODE_INSTALLED="$(opencode --version | awk '{print $NF}' | sed 's/^v//')"
         OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
       fi
-      [ "$PENDING" -eq 0 ]
       [ "$HELD" -eq 0 ]
-      [ "$DRY_ACTIONS" -eq 0 ]
-      [ "$SKIP_OPENCODE" -eq 1 ] || { [ -n "$OPENCODE_INSTALLED" ] && [ "$OPENCODE_INSTALLED" = "$OPENCODE_LATEST" ]; }
+      if [ "$PROV_MODE" != fast ]; then
+        [ "$PENDING" -eq 0 ]
+        [ "$DRY_ACTIONS" -eq 0 ]
+        [ "$SKIP_OPENCODE" -eq 1 ] || { [ -n "$OPENCODE_INSTALLED" ] && [ "$OPENCODE_INSTALLED" = "$OPENCODE_LATEST" ]; }
+      fi
       {
         printf 'apt_pending=%s\n' "$PENDING"
+        printf 'apt_pending_basis=%s\n' "$APT_PENDING_BASIS"
+        printf 'apt_index_age=%s\n' "$APT_INDEX_AGE"
         printf 'apt_held=%s\n' "$HELD"
         printf 'unattended_dry_run_actions=%s\n' "$DRY_ACTIONS"
         printf 'opencode_installed=%s\n' "$OPENCODE_INSTALLED"
@@ -1042,10 +1066,30 @@ provision:
         printf 'antigravity_version=%s\n' "$AGY_VERSION"
       } > "$OUT/apps.txt"
 
+      # NIN-781 provision evidence: identical field set full/fast, no silent
+      # skip — the fast_start line always states mode, reason and epoch.
+      {
+        printf 'provision_mode=%s\n' "$PROV_MODE"
+        if [ "$PROV_MODE" = fast ]; then
+          printf 'fast_start=skipped reason=%s epoch=%s\n' "$PROV_REASON" "$PROV_EPOCH"
+        else
+          printf 'fast_start=full reason=%s epoch=%s\n' "$PROV_REASON" "$PROV_EPOCH"
+        fi
+        printf 'epoch=%s\n' "$PROV_EPOCH"
+        printf 'template_sha256=%s\n' "$PROV_TEMPLATE_SHA"
+        printf 'built_at=%s\n' "$BUILT_AT"
+        printf 'apt_index_age=%s\n' "$APT_INDEX_AGE"
+        printf 'apt_pending=%s\n' "$PENDING"
+        printf 'apt_pending_basis=%s\n' "$APT_PENDING_BASIS"
+        printf 'lockfile_sha256=%s\n' "$LOCKFILE_SHA"
+        printf 'npm_global_sha256=%s\n' "$NPM_GLOBAL_SHA"
+        printf 'captured_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      } > "$OUT/provision.txt"
+
       rm -f "$OUT/manifest.sha256"
       (
         cd "$OUT"
-        sha256sum freshness.txt firewall.txt services.txt ingress.txt policy.txt pre-finalizer.txt unattended-dry-run.txt apps.txt > manifest.sha256
+        sha256sum freshness.txt firewall.txt services.txt ingress.txt policy.txt pre-finalizer.txt unattended-dry-run.txt apps.txt provision.txt > manifest.sha256
       )
       chmod 0444 "$OUT"/*
       chown -R root:root "$OUT"
@@ -1314,11 +1358,43 @@ provision:
       # apt config; waits for functional tunnel when present; hard-fails
       # anti-leak on broken path / missing marker), THEN apt on that path.
       /usr/local/sbin/nine-lima-proxy-converge
+      # NIN-781: provision_mode arrives via the per-VM marker on the
+      # read-only lima-shared mount (same channel as .skip-opencode, D-014).
+      # Absent/malformed marker = full converge; fast is never inferred.
+      # Proxy converge above ALWAYS runs first, in both modes (anti-leak
+      # order unchanged); security posture, evidence and finalizer below
+      # also always run. Only the converge/install segments are skipped.
+      PROVISION_MODE=full; PROVISION_EPOCH=unknown; PROVISION_TEMPLATE_SHA=unknown; PROVISION_REASON=default
+      _VM_HOSTNAME="$(hostname)"; case "$_VM_HOSTNAME" in lima-*) _VM_HOSTNAME="${_VM_HOSTNAME#lima-}" ;; esac
+      _MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
+      _MODE_FILE="$_MOUNT_PT/.instances/${_VM_HOSTNAME}.provision-mode"
+      if [ -n "$_MOUNT_PT" ] && [ -f "$_MODE_FILE" ]; then
+        _m="$(sed -n 's/^mode=//p' "$_MODE_FILE" | head -n1)"
+        case "$_m" in
+          fast|full)
+            PROVISION_MODE="$_m"
+            PROVISION_EPOCH="$(sed -n 's/^epoch=//p' "$_MODE_FILE" | head -n1)"; [ -n "$PROVISION_EPOCH" ] || PROVISION_EPOCH=unknown
+            PROVISION_TEMPLATE_SHA="$(sed -n 's/^template_sha256=//p' "$_MODE_FILE" | head -n1)"; [ -n "$PROVISION_TEMPLATE_SHA" ] || PROVISION_TEMPLATE_SHA=unknown
+            PROVISION_REASON="$(sed -n 's/^reason=//p' "$_MODE_FILE" | head -n1)"; [ -n "$PROVISION_REASON" ] || PROVISION_REASON=unknown
+            ;;
+          *) echo "NIN-781: malformed provision-mode marker ('$_m') — full converge" >&2 ;;
+        esac
+      fi
+      echo "NIN-781: provision_mode=$PROVISION_MODE epoch=$PROVISION_EPOCH reason=$PROVISION_REASON"
+      # Marker state for later segments (also read inside the full-only
+      # block below; duplicated so fast mode keeps STATE/PROXY_PORT).
+      MOUNT_PT="$_MOUNT_PT"; MARKER="$MOUNT_PT/.proxy-state"
+      STATE="$(head -n1 "$MARKER" 2>/dev/null | tr -d '[:space:]')"
+      PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" 2>/dev/null | head -n1)"
+
 
       # NIN-266: install from Tailscale's signed official apt repository.
       # The release key is fetched once over TLS; package metadata and
       # payloads are then checked by apt against that key. Never use the
       # mutable `install.sh | sh` pattern or an unverified static download.
+      if [ "$PROVISION_MODE" = fast ]; then
+        echo "NIN-781: fast start — skipping tailscale-repo/apt/dist-upgrade/toolchain converge"
+      else
       . /etc/os-release
       TAILSCALE_SUITE="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
       if [ -z "$TAILSCALE_SUITE" ]; then
@@ -1467,6 +1543,7 @@ provision:
       command -v cargo
       command -v rustc
       command -v gh
+      fi  # end full-only apt/toolchain converge
 
       # --- NIN-265: filesystem isolation controls (build time, root) ---
       # Mask unused host/LAN filesystem sharing and container services. This
@@ -1568,6 +1645,9 @@ provision:
       systemctl is-active nine-lima-tailscale-no-public.service
       systemctl is-enabled nine-lima-tailscale-no-public.service
 
+      if [ "$PROVISION_MODE" = fast ]; then
+        echo "NIN-781: fast start — skipping nine-gh/linear-cli/npm-global/install-apps converge"
+      else
       # --- NIN-276: nine-gh clone + global ngh (build time, root) ---
       # gh ships from the SAME signed Ubuntu repos as the rest of the
       # toolchain (apt_install above - no new outbound host; signature
@@ -1795,6 +1875,7 @@ provision:
       # NIN-375: default app layer (e.g. Antigravity CLI). Runs before evidence
       # so apps.txt/manifest capture the installed versions.
       /usr/local/sbin/nine-lima-install-apps
+      fi  # end full-only clone/npm/apps converge
 
       if [ -f /var/run/reboot-required ]; then
         echo "NIN-269 note: reboot required after build-time full-upgrade; no automatic reboot (D-004/D-010)" >&2
@@ -1803,6 +1884,29 @@ provision:
       # Verification evidence is refreshed before the finalizer on every root
       # provision. The marker makes a prior finalized VM one-way: once set by
       # the NEW-VM host bootstrap, future root starts re-finalize at the end.
+      # NIN-781: guest provision state (claim; host record is authoritative).
+      install -d -o root -g root -m 0755 /var/lib/nine-lima
+      _PREV_BUILT_AT="$(sed -n 's/^built_at=//p' /var/lib/nine-lima/provision-state 2>/dev/null | head -n1)"
+      if [ "$PROVISION_MODE" = full ]; then _BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)";
+      elif [ -n "$_PREV_BUILT_AT" ]; then _BUILT_AT="$_PREV_BUILT_AT"; else _BUILT_AT=unknown; fi
+      {
+        printf 'mode=%s\n' "$PROVISION_MODE"
+        printf 'epoch=%s\n' "$PROVISION_EPOCH"
+        printf 'template_sha256=%s\n' "$PROVISION_TEMPLATE_SHA"
+        printf 'reason=%s\n' "$PROVISION_REASON"
+        printf 'built_at=%s\n' "$_BUILT_AT"
+      } > /var/lib/nine-lima/provision-state
+      chmod 0444 /var/lib/nine-lima/provision-state
+      if [ "$PROVISION_MODE" = fast ]; then
+        # Security posture is never skipped on the fast path.
+        nft list table inet nine_lima_tailscale >/dev/null
+        test -r /var/lib/nine-lima/runtime-finalized
+        if grep -Rhs 'NOPASSWD' /etc/sudoers /etc/sudoers.d 2>/dev/null | grep -qv '^root'; then
+          echo "NIN-781: non-root NOPASSWD grant present on fast path" >&2; exit 1
+        fi
+        echo "NIN-781: fast-path security posture ok (nftables + finalized + sudoers)"
+      fi
+
       systemctl enable nine-lima-runtime-finalizer.service
       /usr/local/sbin/nine-lima-build-evidence
       if [ -e /var/lib/nine-lima/runtime-finalized ] \
