@@ -46,6 +46,14 @@ case "$STATE" in
      echo; echo "RESULT: $PASS passed, $FAIL failed"; exit 1 ;;
 esac
 
+# NIN-781: provision evidence must state mode/epoch explicitly (no silent
+# skip). Independent of fast/full: verify itself is never skipped.
+if run 'grep -q "^fast_start=" /var/lib/nine-lima/evidence/provision.txt && grep -q "^epoch=" /var/lib/nine-lima/evidence/provision.txt && grep -q "^built_at=" /var/lib/nine-lima/evidence/provision.txt && grep "^fast_start=" /var/lib/nine-lima/evidence/provision.txt' >/dev/null; then
+  ok "provision evidence records fast_start mode/reason/epoch (NIN-781)"
+else
+  bad "provision evidence missing fast_start/epoch/built_at (NIN-781)"
+fi
+
 check_cmd() {
   local v; v="$(run "$2")"
   if [ -n "$v" ]; then ok "$1: $v"; else bad "$1 missing (cmd: $2)"; fi

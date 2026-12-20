@@ -26,7 +26,7 @@ installs the toolchain, and verifies the result.
 | `bin/lima-cli` | Unified CLI entry: `setup`, `create-vm`, `start-vm`, `verify-vm`, `check-drift`, `proxy`, plus a thin `limactl` front door for `start` / `stop` / `shell` / `list` / `restart` / `delete` / `remove` / `rm` (NIN-393). `start` is not `start-vm`. Official `lima` is not replaced |
 | `scripts/install-lima.sh` | Installs Lima to `~/.local` without Admin; pinned SHA256 verification |
 | `scripts/create-vm.sh` | Installs template, creates/starts VM, converges proxy, optionally authenticates Tailscale, optionally configures OpenCode credentials from secure stdin, and runs verification (no skill downloads — NIN-279) |
-| `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT`; configured OpenCode services restart after env convergence |
+| `scripts/start-vm.sh` | NIN-291: starts an EXISTING VM — wraps `limactl start` + marker → ensure → guest converge → sync-env; optional `--proxy PORT`; configured OpenCode services restart after env convergence. NIN-781/D-015: `--fast-start` opt-in skip-converge behind the four-evidence host epoch gate (template sha / epoch / toolchain hashes / previous health ok), loud fallback, health gate after skip, one automatic full converge on health failure; `--converge`/no flag = default full converge |
 | `scripts/proxy.sh` | NIN-273 host helper: `marker` (from `--proxy` only) / `ensure` relay+tunnel / `sync-env` env carriers and configured OpenCode restart / `status` / `stop` |
 | `scripts/proxy-relay.py` | SSRF fence between guest tunnel and Clash (public targets only) |
 | `scripts/dev-proxy-fixture.py` | TEST-ONLY Clash stand-in for hosts without real Clash (proof/review reruns) |
@@ -235,3 +235,22 @@ Lima is installed on this host (`~/.local/bin/limactl`). VMs as of
 old-template evidence for F-05/F-07). `wallstreet`/`oc1`/`oc2` were built
 from `hardened.yaml` (see audit Appendix A.1); `nin273-proof` is the
 new-template (`hostLoopback: false`) evidence VM (audit Appendix B).
+
+
+## NIN-781 fast-start epoch gate (D-015)
+
+默認全收斂；`--fast-start` 在四項證據齊全時可跳過，並以 health 為 gate；
+新 base VM 晉升前仍須 full verify. Host epoch record:
+`~/lima-shared/.instances/<vm>.epoch` (authoritative; guest
+`/var/lib/nine-lima/evidence/provision.txt` is a claim with
+`fast_start=… reason=… epoch=…`, `built_at`, `apt_index_age`,
+`apt_pending`+basis, lockfile/npm-global hashes — same field set full/fast,
+unknown never 0). `provision_mode` reaches the guest via the per-VM
+`.provision-mode` marker on the read-only lima-shared mount (D-014 channel).
+Proxy converge first, security posture, evidence and finalizer always run;
+only apt/toolchain/clone/npm/apps converge segments are skipped.
+`nine-lima-health --json` is consumed only (NIN-783 owns it;
+`NINE_LIMA_HEALTH_CMD` is the stub injection point); unavailable health
+means the next fast start falls back. `lima-cli list --health` displays
+`health_ok` + `freshness_age`. No age hard threshold, no graded exit codes,
+no clone-vm in this card.

@@ -36,6 +36,11 @@ usage() {
                      managed access service are left out (the rest of the
                      toolchain is unchanged). NIN-530. Cannot be combined
                      with --opencode-username/-password-stdin/-port.
+  --converge         NIN-781: explicit full converge (the create default;
+                     create always full-converges — a new VM has no epoch
+                     record to skip against).
+  --fast-start       NIN-781: NOT valid on create (usage error). Fast start
+                     is a start-vm opt-in for existing VMs only.
 EOF
   exit 1
 }
@@ -49,6 +54,7 @@ TAILSCALE_AUTH_GIVEN=0; TAILSCALE_AUTH_SOURCE=""; TAILSCALE_AUTH_KEY=""
 OPENCODE_GIVEN=0; OPENCODE_USERNAME=""; OPENCODE_PASSWORD=""
 OPENCODE_PASSWORD_STDIN=0; OPENCODE_PORT=""
 SKIP_OPENCODE=0
+FAST_START=0; CONVERGE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --cpus)           CPUS="$2"; shift 2 ;;
@@ -108,9 +114,18 @@ while [ $# -gt 0 ]; do
         *) echo "ERROR: unsupported --skip feature '${1#*=}' (supported: opencode)" >&2; exit 1 ;;
       esac
       shift ;;
+    --fast-start) FAST_START=1; shift ;;
+    --converge) CONVERGE=1; shift ;;
     *) echo "❌ 未知選項: $1"; usage ;;
   esac
 done
+
+# NIN-781: --fast-start on create is a usage error before any side effect —
+# a new VM has no host epoch record, so there is nothing to skip against.
+if [ "$FAST_START" = 1 ]; then
+  echo "ERROR: --fast-start is not valid on create-vm (new VM has no epoch record); use start-vm --fast-start on an existing VM" >&2
+  exit 1
+fi
 
 # NIN-273 (Decision 2026-12-02): --proxy 係唯一開關。invalid port 要clear
 # fail，冇 default、冇 fallback，而且必須喺任何 side effect（模板安裝、
@@ -322,6 +337,27 @@ if [ "$SKIP_OPENCODE" -eq 1 ]; then
 else
   rm -f "$OPENCODE_SKIP_MARKER"
 fi
+# NIN-781: create always full-converges. Write the provision-mode marker
+# (same per-VM channel as skip-opencode) with the next epoch so guest
+# evidence and the host epoch record agree after this build.
+EPOCH_RECORD="$FEATURE_DIR/$VM_NAME.epoch"
+PREV_EPOCH=0
+if [ -f "$EPOCH_RECORD" ]; then
+  PREV_EPOCH="$(sed -n 's/^epoch=//p' "$EPOCH_RECORD" | head -n1)"
+  case "$PREV_EPOCH" in ''|*[!0-9]*) PREV_EPOCH=0 ;; esac
+fi
+CREATE_EPOCH=$((PREV_EPOCH + 1))
+if command -v sha256sum >/dev/null 2>&1; then CREATE_TEMPLATE_SHA="$(sha256sum "$TEMPLATE_SRC" | awk '{print $1}')";
+else CREATE_TEMPLATE_SHA="$(shasum -a 256 "$TEMPLATE_SRC" | awk '{print $1}')"; fi
+{
+  printf 'mode=full\n'
+  printf 'epoch=%s\n' "$CREATE_EPOCH"
+  printf 'template_sha256=%s\n' "$CREATE_TEMPLATE_SHA"
+  printf 'reason=%s\n' "$([ "$CONVERGE" = 1 ] && echo converge-flag || echo create-full-converge)"
+} > "$FEATURE_DIR/$VM_NAME.provision-mode"
+chmod 0644 "$FEATURE_DIR/$VM_NAME.provision-mode"
+echo "==> provision_mode=full epoch=$CREATE_EPOCH (create always full-converges)"
+
 INSTANCE_YAML="$HOME/.lima/$VM_NAME/lima.yaml"
 if [ -f "$INSTANCE_YAML" ]; then
   # Existing instances contain resolved provision and portForwards copies.
@@ -543,6 +579,51 @@ else
   echo "==> existing finalized VM: root provision and finalizer already completed during start"
 fi
 "$SCRIPT_DIR/verify-vm.sh" "$VM_NAME"
+
+# NIN-781: host epoch record (authoritative) + previous-health evidence for
+# the next start-vm --fast-start gate. Health is consumed only (NIN-783 owns
+# nine-lima-health); unavailable is recorded explicitly, never faked, and
+# simply makes the next fast start fall back. NINE_LIMA_HEALTH_CMD is the
+# stub injection point (VM name as $1, health JSON on stdout).
+HEALTH_OK=unknown; HEALTH_STATE=unavailable; HEALTH_FRESHNESS_AGE=unknown
+HEALTH_JSON=""; HEALTH_RC=0
+if [ -n "${NINE_LIMA_HEALTH_CMD:-}" ]; then
+  HEALTH_JSON="$(bash -c "$NINE_LIMA_HEALTH_CMD" nine-lima-health "$VM_NAME" 2>/dev/null)" || HEALTH_RC=$?
+else
+  HEALTH_JSON="$(limactl shell "$VM_NAME" -- nine-lima-health --json 2>/dev/null)" || HEALTH_RC=$?
+fi
+if [ "$HEALTH_RC" -ne 127 ] && [ -n "$HEALTH_JSON" ]; then
+  _parsed="$(printf '%s' "$HEALTH_JSON" | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin); print(str(d.get("ok","unknown")).lower(), d.get("freshness_age","unknown"))
+except Exception: print("unknown unknown")' 2>/dev/null || echo "unknown unknown")"
+  HEALTH_OK="${_parsed%% *}"; HEALTH_FRESHNESS_AGE="${_parsed#* }"
+  if [ "$HEALTH_OK" = true ]; then HEALTH_STATE=ok; else HEALTH_STATE=failed; fi
+fi
+echo "==> nine-lima-health state=$HEALTH_STATE ok=$HEALTH_OK freshness_age=$HEALTH_FRESHNESS_AGE"
+_guest_claim() { limactl shell "$VM_NAME" -- sh -c "sed -n 's/^$1=//p' /var/lib/nine-lima/evidence/provision.txt 2>/dev/null | head -n1" 2>/dev/null || true; }
+GUEST_EPOCH="$(_guest_claim epoch)"; [ -n "$GUEST_EPOCH" ] || GUEST_EPOCH=unknown
+GUEST_LOCK="$(_guest_claim lockfile_sha256)"; [ -n "$GUEST_LOCK" ] || GUEST_LOCK=unknown
+GUEST_NPM="$(limactl shell "$VM_NAME" -- sh -c 'npm ls -g --depth=0 --json 2>/dev/null | sha256sum | awk "{print \$1}"' 2>/dev/null || true)"; [ -n "$GUEST_NPM" ] || GUEST_NPM=unknown
+BUILT_AT="$(_guest_claim built_at)"; [ -n "$BUILT_AT" ] || BUILT_AT=unknown
+{
+  printf 'vm_name=%s\n' "$VM_NAME"
+  printf 'template_sha256=%s\n' "$CREATE_TEMPLATE_SHA"
+  printf 'epoch=%s\n' "$CREATE_EPOCH"
+  printf 'guest_epoch=%s\n' "$GUEST_EPOCH"
+  printf 'lockfile_sha256=%s\n' "$GUEST_LOCK"
+  printf 'guest_lockfile_sha256=%s\n' "$GUEST_LOCK"
+  printf 'npm_global_sha256=%s\n' "$GUEST_NPM"
+  printf 'guest_npm_global_sha256=%s\n' "$GUEST_NPM"
+  printf 'built_at=%s\n' "$BUILT_AT"
+  printf 'last_mode=full\n'
+  printf 'last_health_ok=%s\n' "$HEALTH_OK"
+  printf 'last_health_state=%s\n' "$HEALTH_STATE"
+  printf 'freshness_age=%s\n' "$HEALTH_FRESHNESS_AGE"
+  printf 'recorded_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} > "$EPOCH_RECORD"
+chmod 0644 "$EPOCH_RECORD"
+echo "==> host epoch record written: $EPOCH_RECORD (epoch=$CREATE_EPOCH)"
 
 printf '\n🎉 VM Ready for user: %s (runtime finalized)\n' "$VM_NAME"
 printf '   進入 VM: export PATH="$HOME/.local/bin:$PATH" && limactl shell %s\n' "$VM_NAME"
