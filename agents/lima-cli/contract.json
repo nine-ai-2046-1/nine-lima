@@ -104,12 +104,12 @@
             "implemented": true
         },
         {
-            "applies_to": "accepted, no-op for read-only batch-1 verbs; enforced for writes in batch 2",
+            "applies_to": "read-only verbs: accepted no-op; clone-vm/pull/destroy: preflight only, no mutation",
             "flag": "--dry-run",
             "implemented": true
         },
         {
-            "applies_to": "accepted, no-op for read-only batch-1 verbs; destructive gate in batch 2",
+            "applies_to": "confirmation bypass for clone-vm --stop-source and destroy (destroy also accepts --confirm-name)",
             "flag": "--yes",
             "implemented": true
         },
@@ -123,10 +123,13 @@
         "secret in argv is refused: --tailscale-auth-key => exit 12 SECURITY_REFUSED, use --tailscale-auth-key-file or --tailscale-auth-key-stdin",
         "--set/--mount*/--network style security-field overrides are refused (exit 12)",
         "never use raw limactl for lifecycle operations; always go through lima-cli",
-        "health PASS != security verification passed; security conclusions require verify-vm"
+        "health PASS != security verification passed; security conclusions require verify-vm",
+        "clone-vm restores the whole instance under a new name: storage/OpenCode context/gh/linear tokens are kept, no identity reset, no secret scrubbing (NIN-782 v2)",
+        "tailscale reauth is clone-first-boot only: clone-source marker + nine_clone_reauth param, NeedsLogin/Stopped only, Running refused, logout first, one-shot; general finalized VMs still refuse key injection",
+        "destroy requires --pull GUEST=HOST (repeatable) or explicit --no-pull, refuses nine-lima-base marker without --allow-base, and logs out tailscale before delete unless --keep-tailscale"
     ],
     "health_schema": "nine-lima-health/1",
-    "note": "Batch 1 implements the read-only verbs below (implemented=true). Verbs with implemented=false are the agreed final contract surface for batch 2 and MUST NOT be invoked yet; `lima-cli schema --json` returns this object verbatim so skill, contract and CLI cannot drift silently.",
+    "note": "Batch 1 read-only verbs + NIN-782 ephemeral verbs (clone-vm/pull/destroy) are implemented=true. Remaining implemented=false verbs are the agreed final contract surface for batch 2 and MUST NOT be invoked yet; `lima-cli schema --json` returns this object verbatim so skill, contract and CLI cannot drift silently. Envelope lima-cli/1, exit codes and health schema are unchanged by NIN-782.",
     "schema": "lima-cli/1",
     "verbs": [
         {
@@ -291,15 +294,30 @@
                 "SRC",
                 "NEW"
             ],
-            "batch": 2,
             "danger": 2,
+            "exit_codes": [
+                0,
+                2,
+                3,
+                4,
+                5,
+                7,
+                8,
+                11,
+                12
+            ],
             "flags": [
                 "--json",
                 "--stop-source",
-                "--tailscale-key-file"
+                "--start",
+                "--reauth",
+                "--tailscale-auth-key-file",
+                "--tailscale-auth-key-stdin",
+                "--yes",
+                "--dry-run"
             ],
-            "implemented": false,
-            "note": "clone mechanism/identity is NIN-782; this is the CLI surface",
+            "implemented": true,
+            "note": "ephemeral restore-as-is clone (CoW via limactl clone); single preflight, no collision hunting; --reauth is the one-shot first-boot tailscale narrow gate (key via stdin/file only, never argv). Skip-converge fast start depends on NIN-781 + start verb narrowing; not claimed here. Mac real-clone/CoW/reauth unverified (stub only)",
             "verb": "clone-vm"
         },
         {
@@ -388,31 +406,57 @@
                 "GUEST_PATH",
                 "HOST_PATH"
             ],
-            "batch": 2,
             "danger": 1,
-            "flags": [
-                "--json"
+            "exit_codes": [
+                0,
+                2,
+                3,
+                4,
+                5,
+                7,
+                8,
+                11,
+                12
             ],
-            "implemented": false,
+            "flags": [
+                "--json",
+                "--force",
+                "--dry-run"
+            ],
+            "implemented": true,
+            "note": "limactl copy -r NAME:GUEST_PATH HOST_PATH; VM must be Running; refuses host overwrite without --force",
             "verb": "pull"
         },
         {
             "args": [
                 "NAME"
             ],
-            "batch": 2,
             "danger": 3,
+            "exit_codes": [
+                0,
+                2,
+                3,
+                4,
+                5,
+                7,
+                8,
+                11,
+                12
+            ],
             "flags": [
                 "--json",
+                "--pull",
+                "--keep",
+                "--no-pull",
                 "--confirm-name",
                 "--yes",
                 "--force",
                 "--allow-base",
-                "--keep",
-                "--keep-tailscale"
+                "--keep-tailscale",
+                "--dry-run"
             ],
-            "implemented": false,
-            "note": "confirm gate + nine-lima-base marker refusal + tailscale logout by default; delete/remove/rm narrow into the same gate",
+            "implemented": true,
+            "note": "order: pull results -> tailscale logout -> stop -> delete. --pull/--keep take GUEST_PATH=HOST_PATH (repeatable); --no-pull confirms discarding. Confirm gate + nine-lima-base refusal + logout-by-default; stopped VM refuses without --keep-tailscale. delete/remove/rm narrowing into this gate is still batch 2",
             "verb": "destroy"
         },
         {

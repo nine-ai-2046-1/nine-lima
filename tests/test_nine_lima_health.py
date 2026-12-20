@@ -108,7 +108,8 @@ class Alignment(unittest.TestCase):
         self.assertEqual(contract["schema"], "lima-cli/1")
         implemented = {v["verb"] for v in contract["verbs"] if v.get("implemented")}
         self.assertEqual(implemented, {"doctor", "schema", "list", "status",
-                                       "logs", "health", "wait-ready"})
+                                       "logs", "health", "wait-ready",
+                                       "clone-vm", "pull", "destroy"})
         codes = [e["code"] for e in contract["exit_codes"]]
         self.assertEqual(codes, [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
         skill = (ROOT / "agents/lima-cli/SKILL.md").read_text()

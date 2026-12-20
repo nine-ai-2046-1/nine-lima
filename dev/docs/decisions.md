@@ -383,3 +383,40 @@ from the template on every `create-vm`, and would show as template drift);
 <feature>` spelling).
 
 **Related:** NIN-530, NIN-275, NIN-273, D-004, D-005, D-013.
+
+## D-015 — 2026-12-20 — Ephemeral clone is restore-as-is; Tailscale reauth is a one-shot narrow gate (NIN-782)
+
+**Decision:** `lima-cli clone-vm SRC DST` restores the whole instance
+under a new name (Lima CoW): storage, OpenCode context and gh/linear
+tokens travel with the clone; no identity reset, no secret scrubbing
+(the pristine-golden brief is void). The only divergence is Tailscale:
+a clone's first boot may reauth through a one-shot gate requiring BOTH
+the host-written clone-source marker (instance dir + guest-visible
+twin on the read-only lima-shared mount) AND
+`param.nine_clone_reauth=true`; guest root provision logs out the
+inherited identity first, only `NeedsLogin`/`Stopped` may take a new
+key (stdin only, `/run` temp file), `Running` refuses, funnel/serve
+stay reset, and consumption is recorded guest-side so the gate cannot
+replay. General finalized VMs keep refusing key injection.
+`destroy` is ordered pull → tailscale logout → stop → delete, refuses
+the `nine-lima-base` mother marker without `--allow-base`, and
+requires an explicit `--pull`/`--no-pull` choice. Full design:
+`dev/docs/ephemeral-clone.md`.
+
+**Rationale:** The ephemeral-workstation loop (base → clone → use →
+pull → destroy) needs a usable machine in seconds with its logins
+intact; resetting identity would reintroduce the login friction the
+owner explicitly rejected. Tailscale node identity is the one thing
+that actively breaks when duplicated, so it gets a narrow,
+double-conditioned, one-shot exception instead of a general
+finalized-VM key path.
+
+**Alternatives rejected:** pristine golden + identity reset + secret
+scrub (owner v2 direction superseded it); key file on the shared
+mount (readable by every guest); dormant path-triggered root unit for
+key delivery (standing root service, outside the approved gate);
+automatic collision detection (operator lists and picks names; CLI
+does one preflight only).
+
+**Related:** NIN-782, NIN-781 (skip-converge precondition), NIN-783
+(CLI contract; stacked on batch 1), D-013, D-014.

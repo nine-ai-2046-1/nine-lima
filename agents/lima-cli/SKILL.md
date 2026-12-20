@@ -66,4 +66,14 @@ description: Use when the user wants to create, set up, start, stop, shell, list
 - **health vs verify 分家**：`health` 係 guest 內 2–5 秒唯讀「用唔用得」；`verify-vm` 係 host 側分鐘級安全邊界 gate。**health PASS ≠ 安全驗證通過**；要安全結論必須跑 verify。日常等開機用 `wait-ready`（等 health ok），唔好 sleep 猜
 - `list`/`status` 預設唔跑 health（保持快）；要摘要先加 `--health`
 - 幾時拒絕：要求加 mount / port forward / 改 network / `--set` 安全欄位 / guest 內 sudo / secret 放 argv（`--tailscale-auth-key` 會被拒，用 `-file`/`-stdin`）——全部拒絕，唔准用 raw `limactl` 繞過 lima-cli
-- 未實作 verb（contract 入面 `implemented: false`，例如 destroy/clone-vm/exec）唔好扮有得用；batch 2 先落地
+- 未實作 verb（contract 入面 `implemented: false`，例如 exec/start 收窄）唔好扮有得用；batch 2 先落地
+
+## Ephemeral 工位（NIN-782，agent 用）
+
+閉環：`clone-vm base job1 --start` → 用 → `pull` 成果 → `destroy`。**Mac 實機未測**（只 stub/fixture）；真 CoW 秒數、真 clone、真 reauth 轉態唔准聲稱驗證過。
+
+- `lima-cli clone-vm SRC DST [--stop-source --yes] [--start] [--json]`：用新名 restore 成部 instance（Lima CoW）。storage、OpenCode 對話 context、gh/linear token 全部跟住走，**唔做 identity reset、唔清秘密**，clone 完唔使再登入。單次 preflight：SRC 唔存在/DST 已存在/SRC Running（無 `--stop-source`）一律 abort，唔會自動撞名偵測、唔會覆蓋。操作者自己 `list` 揀名
+- Tailscale 係唯一跟唔到嘅：`clone-vm SRC DST --reauth --tailscale-auth-key-stdin`（或 `--tailscale-auth-key-file F`，檔案要 0600）只准 clone 首 boot。host 寫 clone-source marker + `nine_clone_reauth` param 開閘，guest root provision 先 `tailscale logout` 清繼承 node（只准 NeedsLogin/Stopped，Running 拒），再經 stdin 入新 key，一次性失效。一般 finalized VM 行 reauth 照舊被拒；唔准重開 funnel/serve。母機冇入過 key 就照 clone，唔使 `--reauth`
+- `lima-cli pull NAME GUEST_PATH HOST_PATH [--force] [--json]`：`limactl copy -r` 抽成果出 host（VM 要 Running；host 路徑已存在唔覆蓋，除非 `--force`）
+- `lima-cli destroy NAME --pull GUEST=HOST [--pull ...] --confirm-name NAME [--json]`：次序固定 pull 成果 → `tailscale logout`（唔留死 node）→ stop → delete。唔要成果要明文 `--no-pull`；`nine-lima-base` marker 母機拒剷（除非 `--allow-base`）；跳過 logout 要明文 `--keep-tailscale`（可能留死 node）；VM Stopped 又唔 keep-tailscale 會拒（logout 要 Running guest）
+- skip-converge（`--fast-start`，NIN-781）未入 main 之前，clone 首 boot 仍可能跑全套 converge；唔好聲稱 clone 開機已經秒級 ready，等 `wait-ready` health ok 先算
