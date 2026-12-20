@@ -1,0 +1,434 @@
+{
+    "batch": 1,
+    "contract_version": "1.0.0",
+    "envelope": {
+        "extensions": [
+            "timing"
+        ],
+        "fields": [
+            "schema",
+            "ok",
+            "command",
+            "exit_code",
+            "data",
+            "error",
+            "duration_ms"
+        ],
+        "rules": [
+            "--json: stdout is exactly one JSON envelope, no human text; progress is NDJSON on stderr",
+            "error is null on success (including HEALTH_WARN, exit 13: warn does not make ok=false)",
+            "data.health embeds the guest nine-lima-health/1 object verbatim, complete even when ok=false",
+            "unknown additive fields (e.g. timing) must be ignored by parsers"
+        ],
+        "schema": "lima-cli/1"
+    },
+    "exit_codes": [
+        {
+            "code": 0,
+            "name": "OK"
+        },
+        {
+            "code": 2,
+            "name": "USAGE"
+        },
+        {
+            "code": 3,
+            "name": "PRECONDITION"
+        },
+        {
+            "code": 4,
+            "name": "NOT_FOUND"
+        },
+        {
+            "code": 5,
+            "name": "VALIDATION"
+        },
+        {
+            "code": 6,
+            "name": "LOCKED"
+        },
+        {
+            "code": 7,
+            "name": "TIMEOUT"
+        },
+        {
+            "code": 8,
+            "name": "OUTCOME_UNKNOWN"
+        },
+        {
+            "code": 9,
+            "name": "UNSUPPORTED"
+        },
+        {
+            "code": 10,
+            "name": "NETWORK"
+        },
+        {
+            "code": 11,
+            "name": "NO_VIRTUALIZATION_ENTITLEMENT"
+        },
+        {
+            "code": 12,
+            "name": "SECURITY_REFUSED"
+        },
+        {
+            "code": 13,
+            "name": "HEALTH_WARN"
+        },
+        {
+            "code": 14,
+            "name": "HEALTH_FAIL"
+        }
+    ],
+    "global_flags": [
+        {
+            "applies_to": "all batch-1 verbs",
+            "flag": "--json",
+            "implemented": true
+        },
+        {
+            "applies_to": "human output / progress",
+            "flag": "--quiet",
+            "implemented": true
+        },
+        {
+            "applies_to": "limactl shell-outs, health, wait-ready overall",
+            "arg": "SECONDS",
+            "flag": "--timeout",
+            "implemented": true
+        },
+        {
+            "applies_to": "accepted, no-op for read-only batch-1 verbs; enforced with locks in batch 2",
+            "arg": "SECONDS",
+            "flag": "--lock-timeout",
+            "implemented": true
+        },
+        {
+            "applies_to": "accepted, no-op for read-only batch-1 verbs; enforced for writes in batch 2",
+            "flag": "--dry-run",
+            "implemented": true
+        },
+        {
+            "applies_to": "accepted, no-op for read-only batch-1 verbs; destructive gate in batch 2",
+            "flag": "--yes",
+            "implemented": true
+        },
+        {
+            "applies_to": "top level",
+            "flag": "--version",
+            "implemented": true
+        }
+    ],
+    "guardrails": [
+        "secret in argv is refused: --tailscale-auth-key => exit 12 SECURITY_REFUSED, use --tailscale-auth-key-file or --tailscale-auth-key-stdin",
+        "--set/--mount*/--network style security-field overrides are refused (exit 12)",
+        "never use raw limactl for lifecycle operations; always go through lima-cli",
+        "health PASS != security verification passed; security conclusions require verify-vm"
+    ],
+    "health_schema": "nine-lima-health/1",
+    "note": "Batch 1 implements the read-only verbs below (implemented=true). Verbs with implemented=false are the agreed final contract surface for batch 2 and MUST NOT be invoked yet; `lima-cli schema --json` returns this object verbatim so skill, contract and CLI cannot drift silently.",
+    "schema": "lima-cli/1",
+    "verbs": [
+        {
+            "args": [],
+            "danger": 0,
+            "exit_codes": [
+                0,
+                2,
+                3,
+                12
+            ],
+            "flags": [
+                "--json"
+            ],
+            "implemented": true,
+            "verb": "doctor"
+        },
+        {
+            "args": [],
+            "danger": 0,
+            "exit_codes": [
+                0,
+                2,
+                12
+            ],
+            "flags": [
+                "--json"
+            ],
+            "implemented": true,
+            "verb": "schema"
+        },
+        {
+            "args": [],
+            "danger": 0,
+            "exit_codes": [
+                0,
+                2,
+                3,
+                7,
+                11,
+                12
+            ],
+            "flags": [
+                "--json",
+                "--health"
+            ],
+            "implemented": true,
+            "note": "without --json/--health the bash front door still thin-forwards to limactl list; --health is opt-in so list stays fast",
+            "verb": "list"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "danger": 0,
+            "exit_codes": [
+                0,
+                2,
+                3,
+                4,
+                5,
+                7,
+                11,
+                12
+            ],
+            "flags": [
+                "--json",
+                "--health"
+            ],
+            "implemented": true,
+            "verb": "status"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "danger": 0,
+            "exit_codes": [
+                0,
+                2,
+                4,
+                5,
+                12
+            ],
+            "flags": [
+                "--json",
+                "--stage",
+                "--lines"
+            ],
+            "implemented": true,
+            "verb": "logs"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "danger": 0,
+            "exit_codes": [
+                0,
+                2,
+                3,
+                4,
+                5,
+                7,
+                8,
+                9,
+                11,
+                12,
+                13,
+                14
+            ],
+            "flags": [
+                "--json"
+            ],
+            "implemented": true,
+            "note": "guest nine-lima-health via limactl shell, read-only, 2-5s target; health PASS is not security verification (verify-vm is)",
+            "verb": "health"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "danger": 0,
+            "exit_codes": [
+                0,
+                2,
+                3,
+                4,
+                5,
+                7,
+                8,
+                9,
+                11,
+                12
+            ],
+            "flags": [
+                "--json",
+                "--timeout",
+                "--interval"
+            ],
+            "implemented": true,
+            "verb": "wait-ready"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "batch": 2,
+            "danger": 2,
+            "flags": [
+                "--json",
+                "--profile",
+                "--skip",
+                "--golden",
+                "--timing-json"
+            ],
+            "implemented": false,
+            "verb": "create"
+        },
+        {
+            "args": [
+                "SRC",
+                "NEW"
+            ],
+            "batch": 2,
+            "danger": 2,
+            "flags": [
+                "--json",
+                "--stop-source",
+                "--tailscale-key-file"
+            ],
+            "implemented": false,
+            "note": "clone mechanism/identity is NIN-782; this is the CLI surface",
+            "verb": "clone-vm"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "batch": 2,
+            "danger": 1,
+            "flags": [
+                "--json",
+                "--converge",
+                "--fast-start",
+                "--proxy"
+            ],
+            "implemented": false,
+            "note": "single entry point; start-vm.sh becomes internal implementation with deprecation line",
+            "verb": "start"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "batch": 2,
+            "danger": 1,
+            "flags": [
+                "--json"
+            ],
+            "implemented": false,
+            "verb": "stop"
+        },
+        {
+            "args": [
+                "NAME",
+                "--",
+                "CMD..."
+            ],
+            "batch": 2,
+            "danger": 2,
+            "flags": [
+                "--json",
+                "--timeout"
+            ],
+            "implemented": false,
+            "verb": "exec"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "batch": 2,
+            "danger": 1,
+            "flags": [],
+            "implemented": false,
+            "note": "TTY only; non-TTY agents use exec --json",
+            "verb": "shell"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "batch": 2,
+            "danger": 0,
+            "flags": [
+                "--json",
+                "--freshness-only",
+                "--compromise-test"
+            ],
+            "implemented": false,
+            "verb": "verify"
+        },
+        {
+            "args": [
+                "[NAME]"
+            ],
+            "batch": 2,
+            "danger": 0,
+            "flags": [
+                "--json"
+            ],
+            "implemented": false,
+            "verb": "drift"
+        },
+        {
+            "args": [
+                "NAME",
+                "GUEST_PATH",
+                "HOST_PATH"
+            ],
+            "batch": 2,
+            "danger": 1,
+            "flags": [
+                "--json"
+            ],
+            "implemented": false,
+            "verb": "pull"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "batch": 2,
+            "danger": 3,
+            "flags": [
+                "--json",
+                "--confirm-name",
+                "--yes",
+                "--force",
+                "--allow-base",
+                "--keep",
+                "--keep-tailscale"
+            ],
+            "implemented": false,
+            "note": "confirm gate + nine-lima-base marker refusal + tailscale logout by default; delete/remove/rm narrow into the same gate",
+            "verb": "destroy"
+        },
+        {
+            "args": [
+                "NAME"
+            ],
+            "batch": 2,
+            "danger": 3,
+            "flags": [
+                "--json",
+                "--force",
+                "--allow-base"
+            ],
+            "implemented": false,
+            "note": "aliases remove/rm; same confirm gate as destroy",
+            "verb": "delete"
+        }
+    ]
+}
