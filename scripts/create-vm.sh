@@ -41,6 +41,17 @@ usage() {
                      record to skip against).
   --fast-start       NIN-781: NOT valid on create (usage error). Fast start
                      is a start-vm opt-in for existing VMs only.
+
+  --profile PROFILE  NIN-780 toolchain profile: minimal|standard|full
+                     (default standard = current toolchain). minimal omits
+                     rust/gh/nine-gh/linear/agy; full currently installs
+                     exactly the same toolchain as standard.
+  --timing-json [PATH|-]
+                     NIN-780: write per-stage host timing JSON. Bare flag
+                     writes ./create-vm-timing-<vm>-<epoch>.json; PATH writes
+                     there; "-" prints the JSON to stdout at the end (after
+                     the normal output). On failure the completed stages
+                     plus the failed stage are still written when possible.
 EOF
   exit 1
 }
@@ -55,6 +66,9 @@ OPENCODE_GIVEN=0; OPENCODE_USERNAME=""; OPENCODE_PASSWORD=""
 OPENCODE_PASSWORD_STDIN=0; OPENCODE_PORT=""
 SKIP_OPENCODE=0
 FAST_START=0; CONVERGE=0
+
+PROFILE="standard"
+TIMING_JSON_GIVEN=0; TIMING_JSON_PATH=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --cpus)           CPUS="$2"; shift 2 ;;
@@ -116,6 +130,19 @@ while [ $# -gt 0 ]; do
       shift ;;
     --fast-start) FAST_START=1; shift ;;
     --converge) CONVERGE=1; shift ;;
+
+    --profile)
+      if [ $# -lt 2 ]; then echo "ERROR: --profile requires minimal|standard|full" >&2; exit 1; fi
+      PROFILE="$2"; shift 2 ;;
+    --profile=*) PROFILE="${1#*=}"; shift ;;
+    --timing-json)
+      TIMING_JSON_GIVEN=1
+      if [ $# -ge 2 ] && { [ "$2" = "-" ] || [ "${2#-}" = "$2" ]; }; then
+        TIMING_JSON_PATH="$2"; shift 2
+      else
+        TIMING_JSON_PATH=""; shift
+      fi ;;
+    --timing-json=*) TIMING_JSON_GIVEN=1; TIMING_JSON_PATH="${1#*=}"; shift ;;
     *) echo "❌ 未知選項: $1"; usage ;;
   esac
 done
@@ -137,6 +164,24 @@ if [ "$PROXY_GIVEN" = 1 ]; then
     echo "❌ --proxy 唔啱：'$PROXY_PORT_OPT' — 需要 1-65535 整數（7891 係 SSRF relay 專用）" >&2
     echo "   冇預設值，唔會 fallback（Decision 2026-12-02）" >&2
     exit 1
+  fi
+fi
+
+# NIN-780: profile + timing destination validated before any side effect.
+case "$PROFILE" in
+  minimal|standard|full) ;;
+  *) echo "ERROR: invalid --profile '$PROFILE' (expected minimal|standard|full)" >&2; exit 1 ;;
+esac
+if [ "$TIMING_JSON_GIVEN" = 1 ]; then
+  if [ -z "$TIMING_JSON_PATH" ]; then
+    TIMING_JSON_PATH="./create-vm-timing-${VM_NAME}-$(date +%s).json"
+  fi
+  if [ "$TIMING_JSON_PATH" != "-" ]; then
+    timing_parent="$(dirname "$TIMING_JSON_PATH")"
+    if [ -d "$TIMING_JSON_PATH" ] || [ ! -d "$timing_parent" ] || [ ! -w "$timing_parent" ]; then
+      echo "ERROR: invalid --timing-json path '$TIMING_JSON_PATH' (parent directory must exist and be writable; path must not be a directory)" >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -264,6 +309,76 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 export PATH="$HOME/.local/bin:$PATH"
 
+# NIN-780 host stage timing. Bash 3.2 compatible (macOS): fragments are
+# accumulated as strings, no associative arrays. Epochs are integer seconds.
+TIMING_FRAGMENTS=""
+TIMING_CURRENT=""
+TIMING_CURRENT_START=0
+TIMING_FAILED_STAGE=""
+TIMING_OVERALL_START="$(date +%s)"
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\000-\037'
+}
+timing_begin() {
+  TIMING_CURRENT="$1"
+  TIMING_CURRENT_START="$(date +%s)"
+}
+timing_end() {
+  local status="${1:-ok}" end_epoch duration fragment
+  [ -n "$TIMING_CURRENT" ] || return 0
+  end_epoch="$(date +%s)"
+  duration=$((end_epoch - TIMING_CURRENT_START))
+  [ "$duration" -ge 0 ] || duration=0
+  fragment="$(printf '{"name":"%s","start_epoch":%s,"end_epoch":%s,"duration_seconds":%s,"status":"%s"}' \
+    "$TIMING_CURRENT" "$TIMING_CURRENT_START" "$end_epoch" "$duration" "$status")"
+  if [ -n "$TIMING_FRAGMENTS" ]; then TIMING_FRAGMENTS="$TIMING_FRAGMENTS,$fragment"; else TIMING_FRAGMENTS="$fragment"; fi
+  TIMING_CURRENT=""
+}
+timing_skip() {
+  timing_begin "$1"
+  timing_end skipped
+}
+write_timing_json() {
+  local result="$1" overall_end total json
+  [ "$TIMING_JSON_GIVEN" = 1 ] || return 0
+  overall_end="$(date +%s)"
+  total=$((overall_end - TIMING_OVERALL_START))
+  [ "$total" -ge 0 ] || total=0
+  json="$(printf '{"vm":"%s","profile":"%s","result":"%s","failed_stage":%s,"total_duration_seconds":%s,"stages":[%s]}' \
+    "$(json_escape "$VM_NAME")" "$PROFILE" "$result" \
+    "$([ -n "$TIMING_FAILED_STAGE" ] && printf '"%s"' "$TIMING_FAILED_STAGE" || printf 'null')" \
+    "$total" "$TIMING_FRAGMENTS")"
+  if [ "$TIMING_JSON_PATH" = "-" ]; then
+    printf '%s\n' "$json"
+  else
+    printf '%s\n' "$json" > "$TIMING_JSON_PATH" \
+      || echo "WARNING: could not write timing JSON to $TIMING_JSON_PATH" >&2
+  fi
+}
+# Single EXIT trap: stop the background proxy supervisor (if still owned)
+# and flush timing, preserving the original exit status. On failure the
+# in-flight stage is closed as failed so partial timing is still emitted.
+ENSURE_PID=""
+create_vm_exit_trap() {
+  local rc=$?
+  if [ -n "${ENSURE_PID:-}" ]; then
+    kill "$ENSURE_PID" 2>/dev/null || true
+    wait "$ENSURE_PID" 2>/dev/null || true
+  fi
+  if [ "$rc" -ne 0 ] && [ -n "$TIMING_CURRENT" ]; then
+    TIMING_FAILED_STAGE="$TIMING_CURRENT"
+    timing_end failed
+  fi
+  if [ "$rc" -eq 0 ]; then
+    write_timing_json success
+  else
+    write_timing_json failed
+  fi
+  exit "$rc"
+}
+trap create_vm_exit_trap EXIT
+
+timing_begin template_validate
 # 1) limactl 必須存在
 if ! command -v limactl >/dev/null 2>&1; then
   echo "❌ 咪有 limactl — 先跑: $SCRIPT_DIR/install-lima.sh"
@@ -302,7 +417,9 @@ fi
 cp "$TEMPLATE_SRC" "$TEMPLATE_DST"
 echo "✅ 模板已安裝: $TEMPLATE_DST (proxy=$([ "$PROXY_GIVEN" = 1 ] && echo "present:${PROXY_PORT_OPT}" || echo absent))"
 limactl template validate "$TEMPLATE_DST"
+timing_end ok
 
+timing_begin marker
 if [ "$VM_EXISTS" = 1 ] && [ "$VM_STATUS" = Running ]; then
   echo "==> stopping finalized VM before marker/template reprovisioning: $VM_NAME"
   limactl stop "$VM_NAME"
@@ -358,6 +475,15 @@ else CREATE_TEMPLATE_SHA="$(shasum -a 256 "$TEMPLATE_SRC" | awk '{print $1}')"; 
 chmod 0644 "$FEATURE_DIR/$VM_NAME.provision-mode"
 echo "==> provision_mode=full epoch=$CREATE_EPOCH (create always full-converges)"
 
+
+# NIN-780: toolchain profile travels like --skip (per-VM file on the
+# read-only lima-shared mount, keyed by VM name). Unlike the presence-only
+# skip marker this file carries a value; guest + verify treat a missing
+# marker as standard (pre-NIN-780 VMs) and an invalid value as a failure.
+PROFILE_MARKER="$FEATURE_DIR/$VM_NAME.profile"
+printf '%s\n' "$PROFILE" > "$PROFILE_MARKER"
+chmod 0644 "$PROFILE_MARKER"
+echo "==> toolchain profile: $PROFILE"
 INSTANCE_YAML="$HOME/.lima/$VM_NAME/lima.yaml"
 if [ -f "$INSTANCE_YAML" ]; then
   # Existing instances contain resolved provision and portForwards copies.
@@ -373,12 +499,14 @@ if [ -f "$INSTANCE_YAML" ]; then
   limactl template validate "$INSTANCE_YAML"
 fi
 
+timing_end ok
+
+timing_begin limactl_start
 # 2.6) NIN-273: background ensure --wait —— 等 sshd 一出就即刻建 relay+tunnel，
 #      因為 guest 嘅 system provision（converge）會等隧道先至 apt。
 #      marker=absent 時佢即刻退出（no-op）。
 bash "$PROXY_SH" ensure --wait "$VM_NAME" &
 ENSURE_PID=$!
-trap 'kill "$ENSURE_PID" 2>/dev/null || true; wait "$ENSURE_PID" 2>/dev/null || true' EXIT
 
 wait_for_provision_completion() {
   local vm="$1" tries=240
@@ -466,6 +594,8 @@ else
   fi
 fi
 
+timing_end ok
+timing_begin provision_wait
 # NIN-374 gate: rc=0 does not prove provisioning succeeded. Block here
 # instead of failing later at OpenCode configure with a misleading error.
 if ! assert_provisioned "$VM_NAME"; then
@@ -487,7 +617,7 @@ else
     exit 1
   fi
 fi
-trap - EXIT
+ENSURE_PID=""
 
 # 3.6) NIN-273: foreground ensure（幂等 re-check；雙保險）
 bash "$PROXY_SH" ensure "$VM_NAME"
@@ -502,6 +632,8 @@ if [ "$VM_EXISTS" = 1 ] \
   echo "ERROR: existing VM has no NIN-268 finalization evidence; recreate this legacy image" >&2
   exit 1
 fi
+
+timing_end ok
 
 # PRE-FINALIZE bootstrap: the only host-to-guest privilege path. It is
 # callable solely for a VM known not to exist at command start, rejects an
@@ -531,6 +663,7 @@ new_vm_pre_finalize_sudo() {
 # and overwrites the file on every exit, and reports auth failure loudly.
 # The pre-finalize probe above reads /dev/null, not this pipe.
 if [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
+  timing_begin tailscale
   echo "==> Tailscale authentication (auth key redacted)"
   if ! printf '%s' "$TAILSCALE_AUTH_KEY" \
     | new_vm_pre_finalize_sudo /bin/bash -lc 'exec /usr/local/sbin/nine-lima-tailscale-auth'; then
@@ -539,12 +672,16 @@ if [ "$TAILSCALE_AUTH_GIVEN" = 1 ]; then
     exit 1
   fi
   unset TAILSCALE_AUTH_KEY
+  timing_end ok
+else
+  timing_skip tailscale
 fi
 
 # 3.9) NIN-275: configure OpenCode managed service mode after proxy sync-env
 # so its systemd process inherits the selected proxy environment at first start.
 # The secret stays on stdin; the remote argv contains only username and port.
 if [ "$OPENCODE_GIVEN" = 1 ]; then
+  timing_begin opencode
   echo "==> OpenCode managed service configuration (password redacted)"
   if ! printf '%s' "$OPENCODE_PASSWORD" \
     | limactl shell "$VM_NAME" -- /bin/bash -lc \
@@ -554,16 +691,24 @@ if [ "$OPENCODE_GIVEN" = 1 ]; then
     exit 1
   fi
   unset OPENCODE_PASSWORD
+  timing_end ok
+else
+  timing_skip opencode
 fi
 
 # 4) Verification and the one-way ready gate.
 # NIN-279: no skill/tool download is performed here; preserve checksum pinning
 # if a future build step adds one.
 if [ "$VM_EXISTS" = 0 ]; then
+  timing_begin evidence
   echo "==> provision complete — refreshing privileged verification evidence"
   new_vm_pre_finalize_sudo /usr/local/sbin/nine-lima-build-evidence
+  timing_end ok
+  timing_begin pre_finalize_verify
   echo "==> verification evidence complete — running pre-finalize verification"
   "$SCRIPT_DIR/verify-vm.sh" "$VM_NAME" --pre-finalize
+  timing_end ok
+  timing_begin finalizer
   echo "==> finalizing runtime privilege (last privileged operation)"
   new_vm_pre_finalize_sudo /usr/local/sbin/nine-lima-runtime-finalizer
   echo "==> finalizer success"
@@ -575,10 +720,16 @@ if [ "$VM_EXISTS" = 0 ]; then
   # ssh reload/finalizer can retire the pre-existing reverse SSH tunnel; the
   # runtime path is re-established host-side without guest privilege.
   bash "$PROXY_SH" ensure "$VM_NAME"
+  timing_end ok
 else
   echo "==> existing finalized VM: root provision and finalizer already completed during start"
+  timing_skip evidence
+  timing_skip pre_finalize_verify
+  timing_skip finalizer
 fi
+timing_begin full_verify
 "$SCRIPT_DIR/verify-vm.sh" "$VM_NAME"
+timing_end ok
 
 # NIN-781: host epoch record (authoritative) + previous-health evidence for
 # the next start-vm --fast-start gate. Health is consumed only (NIN-783 owns

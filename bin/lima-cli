@@ -95,6 +95,12 @@ create-vm flags（傳俾 scripts/create-vm.sh）:
   --skip FEATURE     NIN-530: 唔裝某個預設 feature（現時只支援 opencode）；
                      OpenCode CLI 同 managed service 都會缺席，其餘 toolchain
                      不變。唔可以同 --opencode-* 一齊用
+  --profile PROFILE  NIN-780 toolchain profile: minimal|standard|full
+                     （預設 standard；minimal 省 rust/gh/nine-gh/linear/agy；
+                     full 目前同 standard 裝同一套 toolchain）
+  --timing-json [PATH|-]
+                     NIN-780: 每 stage host timing JSON。唔俾 PATH 寫
+                     ./create-vm-timing-<vm>-<epoch>.json；"-" 印去 stdout
   --dry-run          只顯示會建咩，唔真係建
 
 start-vm flags (passed to scripts/start-vm.sh; only starts EXISTING VMs):
@@ -203,6 +209,41 @@ case "$cmd" in
 
   create-vm)
     export PATH="$HOME/.local/bin:$PATH"
+    # NIN-780: validate --profile / --timing-json here too, so an invalid
+    # value fails before create-vm.sh (and any side effect) is reached.
+    _profile="standard"; _timing="(none)"
+    _prev=""
+    for _a in "$@"; do
+      case "$_prev" in
+        --profile) _profile="$_a" ;;
+        --timing-json)
+          case "$_a" in
+            -) _timing="-" ;;
+            -*) _timing="(default file)" ;;
+            *) _timing="$_a" ;;
+          esac ;;
+      esac
+      case "$_a" in
+        --profile=*) _profile="${_a#*=}" ;;
+        --timing-json=*) _timing="${_a#*=}" ;;
+        --timing-json) _timing="(default file)" ;;
+      esac
+      _prev="$_a"
+    done
+    case "$_prev" in
+      --profile) echo "ERROR: --profile requires minimal|standard|full" >&2; exit 1 ;;
+    esac
+    case "$_profile" in
+      minimal|standard|full) ;;
+      *) echo "ERROR: invalid --profile '$_profile' (expected minimal|standard|full)" >&2; exit 1 ;;
+    esac
+    if [ "$_timing" != "(none)" ] && [ "$_timing" != "(default file)" ] && [ "$_timing" != "-" ]; then
+      _timing_parent="$(dirname "$_timing")"
+      if [ -z "$_timing" ] || [ -d "$_timing" ] || [ ! -d "$_timing_parent" ] || [ ! -w "$_timing_parent" ]; then
+        echo "ERROR: invalid --timing-json path '$_timing' (parent directory must exist and be writable; path must not be a directory)" >&2
+        exit 1
+      fi
+    fi
     dry=0
     _args=()
     for _a in "$@"; do
@@ -218,6 +259,8 @@ case "$cmd" in
       echo "  cwd:      $PWD"
       echo "  template: $CLI_HOME/templates/hardened.yaml"
       echo "  script:   $CLI_HOME/scripts/create-vm.sh"
+      echo "  profile:  $_profile"
+      echo "  timing:   $_timing"
       echo "實際執行: lima-cli create-vm $name [flags]"
       echo "注意: Tailscale auth-key values are always redacted from dry-run output"
       exit 0

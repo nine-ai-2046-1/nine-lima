@@ -36,7 +36,17 @@ bad() { echo "  ❌ FAIL: $1"; FAIL=$((FAIL+1)); }
 run() { limactl shell "$VM" -- bash -lc "$1" 2>/dev/null; }
 # NIN-530: presence marker on the read-only lima-shared mount (per-VM) waives
 # OpenCode checks explicitly instead of letting them fail like a broken build.
+# NIN-780: toolchain profile marker (per-VM value file, same mount/keying as
+# --skip). Missing marker = standard (pre-NIN-780 VM); an invalid value is a
+# hard failure below, never silently treated as minimal.
+PROFILE="$(run 'd="$(awk '\''$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }'\'' /etc/fstab 2>/dev/null)"; h="$(hostname)"; case "$h" in lima-*) h="${h#lima-}" ;; esac; if [ -n "$d" ] && [ -f "$d/.instances/$h.profile" ]; then head -1 "$d/.instances/$h.profile" | tr -d "[:space:]"; else echo standard; fi')"
 SKIP_OPENCODE="$(run 'd="$(awk '\''$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }'\'' /etc/fstab 2>/dev/null)"; h="$(hostname)"; case "$h" in lima-*) h="${h#lima-}" ;; esac; if [ -n "$d" ] && [ -f "$d/.instances/$h.skip-opencode" ]; then echo yes; else echo no; fi')"
+
+case "$PROFILE" in
+  minimal|standard|full) ;;
+  *) echo "ERROR: invalid toolchain profile marker value: '$PROFILE' (expected minimal|standard|full)" >&2; exit 2 ;;
+esac
+echo "toolchain profile: $PROFILE"
 
 echo "═══ 0. Instance state ═══"
 STATE="$(limactl list | awk -v n="$VM" '$1==n {print $2, $4}')"
@@ -134,6 +144,23 @@ else
   bad "host secret material or forwarding environment is exposed"
 fi
 
+# NIN-780: --pre-finalize is a finalizer-gate subset, not a second full
+# verify. Included above: instance running, evidence manifest/ownership/
+# OS-release/pre-finalizer-user, finalizer-not-run-yet, and the 0b quick gate
+# (controls not writable, no host secret forwarding). Excluded here and run
+# exactly once by the post-finalize full verify: freshness (1a), toolchain
+# (1), outbound (3), storage (4), network posture (5), proxy (6), drift (7).
+# create-vm's assert_provisioned artefact gate still runs before this.
+if [ "$PRE_FINALIZE" = 1 ]; then
+  echo
+  echo "pre-finalize subset only; full verify runs once after the finalizer"
+  echo "════════════════════════════════"
+  echo "RESULT: $PASS passed, $FAIL failed"
+  echo "════════════════════════════════"
+  [ "$FAIL" -eq 0 ]
+  exit $?
+fi
+
 freshness_checks() {
   echo "═══ 1a. Freshness and vulnerability signals (NIN-269, point-in-time) ═══"
   check_cmd unattended-upgrades-package 'dpkg-query -W -f='\''${db:Status-Abbrev} ${Version}'\'' unattended-upgrades 2>/dev/null | grep -q '^\''ii '\'' && echo "unattended-upgrades installed: $(dpkg-query -W -f='\''${Version}'\'' unattended-upgrades)"'
@@ -151,8 +178,16 @@ freshness_checks() {
   check_cmd opencode-latest 'installed="$(sed -n "s/^opencode_installed=//p" /var/lib/nine-lima/evidence/freshness.txt)"; latest="$(sed -n "s/^opencode_latest=//p" /var/lib/nine-lima/evidence/freshness.txt)"; current="$(opencode --version | awk '\''{print $NF}'\'' | sed '\''s/^v//'\'')"; [ -n "$installed" ] && [ "$installed" = "$latest" ] && [ "$current" = "$installed" ] || exit 1; echo "installed=$current provision-latest=$latest"'
   fi
   check_cmd typescript-version 'tsc --version'
+  if [ "$PROFILE" = minimal ]; then
+    ok "antigravity-evidence waived (minimal profile: agy not installed)"
+  else
   check_cmd antigravity-evidence 'installed="$(sed -n "s/^antigravity_version=//p" /var/lib/nine-lima/evidence/apps.txt 2>/dev/null)"; recorded="$(sed -n "s/^antigravity_cli=//p" /var/lib/nine-lima/evidence/apps.txt 2>/dev/null)"; current="$(/usr/local/bin/agy --version 2>/dev/null)" || exit 1; current="$(printf "%s\n" "$current" | head -1)"; [ -n "$installed" ] && [ "$installed" = "$current" ] && [ "$recorded" = /usr/local/bin/agy ] && [ "$(command -v agy)" = /usr/local/bin/agy ] || exit 1; echo "antigravity=$current (build evidence, /usr/local/bin/agy)"'
+  fi
+  if [ "$PROFILE" = minimal ]; then
+    ok "source-tool-commits waived (minimal profile: nine-gh/linear-cli not cloned)"
+  else
   check_cmd source-tool-commits 'nine="$(git -C /opt/nine-gh rev-parse --short HEAD)" || exit 1; linear="$(git -C /opt/linear-cli rev-parse --short HEAD)" || exit 1; [ -n "$nine" ] && [ -n "$linear" ] || exit 1; printf "nine-gh=%s linear-cli=%s\\n" "$nine" "$linear"'
+  fi
   echo "  ℹ️  Point-in-time result only: signed APT candidates + npm latest were checked now; this is not a perpetual zero-CVE claim. Non-APT software requires explicit rebuild/create-vm rerun."
 }
 
@@ -173,8 +208,13 @@ check_cmd npx      'npx -v'
 check_cmd tsc      'tsc --version'
 check_cmd python3  'python3 --version'
 check_cmd pip3     'python3 -m pip --version | cut -d, -f1'
-check_cmd cargo    'cargo --version'
-check_cmd rustc    'rustc --version'
+if [ "$PROFILE" = minimal ]; then
+  ok "cargo waived (minimal profile: rust toolchain not installed)"
+  ok "rustc waived (minimal profile: rust toolchain not installed)"
+else
+  check_cmd cargo    'cargo --version'
+  check_cmd rustc    'rustc --version'
+fi
 if [ "$SKIP_OPENCODE" = yes ]; then
   ok "opencode waived (--skip opencode marker present); toolchain checks continue"
 else
@@ -184,23 +224,39 @@ fi
 # `agy`; a non-zero --version must FAIL (exit code, not just stdout content),
 # and `command -v agy` must still point at the root-owned binary (catches a
 # shadow copy such as ~/.local/bin/agy).
+if [ "$PROFILE" = minimal ]; then
+  ok "antigravity waived (minimal profile: agy not installed)"
+  ok "antigravity-path waived (minimal profile: agy not installed)"
+else
 check_cmd antigravity 'out="$(/usr/local/bin/agy --version)" || exit 1; [ -n "$out" ] || exit 1; printf "%s\n" "$out" | head -1'
 check_cmd antigravity-path '[ "$(command -v agy)" = /usr/local/bin/agy ] || exit 1; echo "agy resolves to /usr/local/bin/agy"'
+fi
 check_cmd git      'git --version'
 # NIN-276: GitHub CLI (apt, signed Ubuntu repos), the nine-gh clone and
 # the global ngh wrapper. Bare `ngh` prints its usage and exits 0 with NO
 # gh auth; the wrapper's actual gh delegation needs a logged-in account
 # (deferred to the auth issue - nothing here requires credentials).
-check_cmd gh      'gh --version'
-check_cmd ngh     'command -v ngh >/dev/null && ngh >/dev/null && echo "ngh present, runnable (usage path, unauthenticated)"'
-check_cmd nine-gh 'git -C /opt/nine-gh remote get-url origin'
+if [ "$PROFILE" = minimal ]; then
+  ok "gh waived (minimal profile: gh not installed)"
+  ok "ngh waived (minimal profile: nine-gh not cloned)"
+  ok "nine-gh waived (minimal profile: nine-gh not cloned)"
+else
+  check_cmd gh      'gh --version'
+  check_cmd ngh     'command -v ngh >/dev/null && ngh >/dev/null && echo "ngh present, runnable (usage path, unauthenticated)"'
+  check_cmd nine-gh 'git -C /opt/nine-gh remote get-url origin'
+fi
 # NIN-277: Linear CLI built from source (clone + npm ci + tsc + symlink to
 # /usr/local/bin/linear). `linear --version` is the auth-independent smoke —
 # it proves install + invocability WITHOUT any Linear credentials (auth is
 # deferred to the auth issue); `linear me` would fail rc=2 AUTH_REQUIRED by
 # design until then.
-check_cmd linear    'linear --version'
-check_cmd linear-cli 'git -C /opt/linear-cli remote get-url origin'
+if [ "$PROFILE" = minimal ]; then
+  ok "linear waived (minimal profile: linear-cli not cloned)"
+  ok "linear-cli waived (minimal profile: linear-cli not cloned)"
+else
+  check_cmd linear    'linear --version'
+  check_cmd linear-cli 'git -C /opt/linear-cli remote get-url origin'
+fi
 # NIN-278: cron is installed AND enabled (template contract, build time).
 # Day-2 job management is user-level and needs NO sudo — the unprivileged
 # guest user drives their own crontab with plain `crontab` (that is the

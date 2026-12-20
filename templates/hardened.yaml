@@ -932,6 +932,15 @@ provision:
       EVIDENCE_SKIP_FILE="$MOUNT_PT/.instances/${EVIDENCE_VM_NAME}.skip-opencode"
       SKIP_OPENCODE=0
       if [ -f "$EVIDENCE_SKIP_FILE" ]; then SKIP_OPENCODE=1; fi
+      # NIN-780: toolchain profile marker (missing = standard, pre-NIN-780).
+      EVIDENCE_PROFILE="standard"
+      if [ -f "$MOUNT_PT/.instances/${EVIDENCE_VM_NAME}.profile" ]; then
+        EVIDENCE_PROFILE="$(head -1 "$MOUNT_PT/.instances/${EVIDENCE_VM_NAME}.profile" | tr -d '[:space:]')"
+      fi
+      case "$EVIDENCE_PROFILE" in
+        minimal|standard|full) ;;
+        *) echo "NIN-780: invalid toolchain profile marker value: '$EVIDENCE_PROFILE'" >&2; exit 1 ;;
+      esac
       if [ "$SKIP_OPENCODE" -eq 1 ]; then
         OPENCODE_INSTALLED="skipped"
         OPENCODE_LATEST="skipped"
@@ -942,6 +951,7 @@ provision:
         OPENCODE_INSTALLED="$(opencode --version | awk '{print $NF}' | sed 's/^v//')"
         OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
       fi
+      printf 'toolchain_profile=%s\n' "$EVIDENCE_PROFILE" >> "$OUT/policy.txt"
       [ "$HELD" -eq 0 ]
       if [ "$PROV_MODE" != fast ]; then
         [ "$PENDING" -eq 0 ]
@@ -1055,6 +1065,14 @@ provision:
       # not whatever `agy` PATH resolution happens to find. A shadow copy in
       # the vendor default location (~/.local/bin/agy) would otherwise be
       # recorded as if it were the shipped binary.
+      if [ "$EVIDENCE_PROFILE" = minimal ]; then
+        {
+          printf 'captured_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          printf 'antigravity_cli=skipped\n'
+          printf 'antigravity_version=skipped\n'
+          printf 'toolchain_profile=minimal\n'
+        } > "$OUT/apps.txt"
+      else
       AGY_PATH="$(command -v agy || true)"
       [ -n "$AGY_PATH" ] || { echo "NIN-375: antigravity CLI missing from PATH at evidence time" >&2; exit 1; }
       [ "$AGY_PATH" = /usr/local/bin/agy ] || { echo "NIN-375: antigravity resolves to $AGY_PATH, expected /usr/local/bin/agy" >&2; exit 1; }
@@ -1065,6 +1083,17 @@ provision:
         printf 'antigravity_cli=%s\n' "$AGY_PATH"
         printf 'antigravity_version=%s\n' "$AGY_VERSION"
       } > "$OUT/apps.txt"
+      fi
+
+      # NIN-780: guest provision segment timings, staged by Stage C at
+      # /var/lib/nine-lima/timings.txt. Absent on pre-NIN-780 images whose
+      # evidence is refreshed without a fresh provision: record that
+      # explicitly instead of inventing numbers.
+      if [ -f /var/lib/nine-lima/timings.txt ]; then
+        cp /var/lib/nine-lima/timings.txt "$OUT/timings.txt"
+      else
+        printf 'timings=unavailable (no provision timing record)\n' > "$OUT/timings.txt"
+      fi
 
       # NIN-781 provision evidence: identical field set full/fast, no silent
       # skip — the fast_start line always states mode, reason and epoch.
@@ -1089,7 +1118,7 @@ provision:
       rm -f "$OUT/manifest.sha256"
       (
         cd "$OUT"
-        sha256sum freshness.txt firewall.txt services.txt ingress.txt policy.txt pre-finalizer.txt unattended-dry-run.txt apps.txt provision.txt > manifest.sha256
+        sha256sum freshness.txt firewall.txt services.txt ingress.txt policy.txt pre-finalizer.txt unattended-dry-run.txt apps.txt provision.txt timings.txt > manifest.sha256
       )
       chmod 0444 "$OUT"/*
       chown -R root:root "$OUT"
@@ -1354,6 +1383,25 @@ provision:
       # never inherited from this ambient environment.
       unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 
+      # NIN-780 guest segment timings. Local file only, no network: staged
+      # here, copied into the evidence directory (timings.txt, hashed in
+      # manifest.sha256) by nine-lima-build-evidence. One line per segment:
+      # segment=<name> start_epoch=<n> end_epoch=<n> duration_seconds=<n>
+      # status=ok|skipped|failed. Truncated each provision run so the file
+      # describes the latest provision, never a mix of boots.
+      install -d -o root -g root -m 0755 /var/lib/nine-lima
+      GUEST_TIMINGS=/var/lib/nine-lima/timings.txt
+      : > "$GUEST_TIMINGS"
+      chmod 0644 "$GUEST_TIMINGS"
+      guest_timing() {
+        local seg_name="$1" seg_start="$2" seg_status="${3:-ok}" seg_end
+        seg_end="$(date +%s)"
+        printf 'segment=%s start_epoch=%s end_epoch=%s duration_seconds=%s status=%s\n' \
+          "$seg_name" "$seg_start" "$seg_end" "$((seg_end - seg_start))" "$seg_status" \
+          >> "$GUEST_TIMINGS"
+      }
+      SEG_T0="$(date +%s)"
+
       # NIN-273: converge proxy config from marker FIRST (writes proxy-only
       # apt config; waits for functional tunnel when present; hard-fails
       # anti-leak on broken path / missing marker), THEN apt on that path.
@@ -1387,6 +1435,26 @@ provision:
       STATE="$(head -n1 "$MARKER" 2>/dev/null | tr -d '[:space:]')"
       PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" 2>/dev/null | head -n1)"
 
+      guest_timing proxy_converge "$SEG_T0" ok
+      SEG_T0="$(date +%s)"
+
+      # NIN-780: toolchain profile marker (per-VM value file on the
+      # read-only lima-shared mount; missing = standard for pre-NIN-780
+      # VMs, invalid value fails the build). minimal omits rust/gh/
+      # nine-gh/linear/agy; standard = current toolchain; full currently
+      # installs exactly the same toolchain as standard.
+      PROFILE_MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
+      PROFILE_HOSTNAME="$(hostname)"
+      case "$PROFILE_HOSTNAME" in lima-*) PROFILE_HOSTNAME="${PROFILE_HOSTNAME#lima-}" ;; esac
+      TOOLCHAIN_PROFILE="standard"
+      if [ -n "$PROFILE_MOUNT_PT" ] && [ -f "$PROFILE_MOUNT_PT/.instances/${PROFILE_HOSTNAME}.profile" ]; then
+        TOOLCHAIN_PROFILE="$(head -1 "$PROFILE_MOUNT_PT/.instances/${PROFILE_HOSTNAME}.profile" | tr -d '[:space:]')"
+      fi
+      case "$TOOLCHAIN_PROFILE" in
+        minimal|standard|full) ;;
+        *) echo "NIN-780: invalid toolchain profile marker value: '$TOOLCHAIN_PROFILE'" >&2; exit 1 ;;
+      esac
+      echo "NIN-780: toolchain profile: $TOOLCHAIN_PROFILE"
 
       # NIN-266: install from Tailscale's signed official apt repository.
       # The release key is fetched once over TLS; package metadata and
@@ -1467,14 +1535,16 @@ provision:
         # no runtime sudo, no new outbound host, no unpinned download
         # (integrity-pin policy from NIN-279: apt signature verification
         # satisfies it; rustup/static.rust-lang.org deliberately NOT used).
+        # NIN-780: minimal drops the rust toolchain and gh from apt;
+        # everything else (incl. git/cron/tailscale/nftables) is unchanged.
+        APT_PACKAGES="nodejs npm python3 python3-pip python3-venv git curl ca-certificates unzip cron nftables tailscale tailscale-archive-keyring unattended-upgrades"
+        if [ "$TOOLCHAIN_PROFILE" != minimal ]; then
+          APT_PACKAGES="$APT_PACKAGES rustc cargo rustfmt rust-clippy gh"
+        fi
+        # shellcheck disable=SC2086 # APT_PACKAGES is a fixed word list above
         apt-get install -y -q -o Acquire::Retries=10 \
           -o Acquire::Queue-Mode=access -o Acquire::http::Pipeline-Depth=1 \
-          nodejs npm \
-          python3 python3-pip python3-venv \
-          rustc cargo rustfmt rust-clippy \
-          git gh curl ca-certificates unzip \
-          cron nftables tailscale tailscale-archive-keyring \
-          unattended-upgrades
+          $APT_PACKAGES
       }
       ok=0
       for i in 1 2 3; do
@@ -1486,6 +1556,8 @@ provision:
         echo "NIN-273: apt failed on the configured path (no direct fallback by design)" >&2
         exit 1
       fi
+      guest_timing tailscale_repo_and_apt_install "$SEG_T0" ok
+      SEG_T0="$(date +%s)"
 
       # NIN-269: converge APT to all candidates currently advertised by the
       # configured, signed repositories. This can add or remove dependencies;
@@ -1536,13 +1608,18 @@ provision:
       systemctl is-enabled apt-daily-upgrade.timer | grep -qx enabled
       unattended-upgrade --dry-run --debug >/var/log/nin269-unattended-dry-run.log 2>&1
 
+      guest_timing apt_converge "$SEG_T0" ok
+      SEG_T0="$(date +%s)"
+
       # 關鍵工具缺一不可（fail fast；獨立命令先至受 set -e 保護）
       command -v node
       command -v npm
       command -v python3
-      command -v cargo
-      command -v rustc
-      command -v gh
+      if [ "$TOOLCHAIN_PROFILE" != minimal ]; then
+        command -v cargo
+        command -v rustc
+        command -v gh
+      fi
       fi  # end full-only apt/toolchain converge
 
       # --- NIN-265: filesystem isolation controls (build time, root) ---
@@ -1645,38 +1722,40 @@ provision:
       systemctl is-active nine-lima-tailscale-no-public.service
       systemctl is-enabled nine-lima-tailscale-no-public.service
 
+      # NIN-780: the post-converge "controls" segments finish here and are
+      # timed in BOTH modes (they always run). Everything below is the
+      # full-only toolchain converge, skipped by NIN-781 --fast-start.
+      guest_timing controls "$SEG_T0" ok
+
       if [ "$PROVISION_MODE" = fast ]; then
-        echo "NIN-781: fast start — skipping nine-gh/linear-cli/npm-global/install-apps converge"
+        echo "NIN-781: fast start — skipping nine-gh/linear-cli/npm-global/install-apps converge (NIN-780 parallel segments)"
       else
-      # --- NIN-276: nine-gh clone + global ngh (build time, root) ---
-      # gh ships from the SAME signed Ubuntu repos as the rest of the
-      # toolchain (apt_install above - no new outbound host; signature
-      # verification satisfies the NIN-279 integrity-pin policy).
-      # nine-gh is cloned ONCE (git over HTTPS: TLS server auth + git's
-      # own content-hash check of every object) and never re-fetched, so
-      # a re-run is a converging no-op and a broken upstream commit
-      # cannot break an existing VM's boot. Proxy env comes ONLY from
-      # the marker (same contract as converge - NO auto-detect; the port
-      # is written by --proxy on the host).
-      NINE_GH_URL="https://github.com/nine-ai-2046-1/nine-gh"
-      NINE_GH_DIR="/opt/nine-gh"
+      # --- NIN-780: parallel toolchain segments ---------------------------
+      # Evidence for independence (this template): proxy converge already
+      # ran FIRST above and is never parallelised. The four segments below
+      # write disjoint paths and read no each other's output:
+      #   nine-gh    -> /opt/nine-gh + /usr/local/bin/ngh   (needs git+gh apt)
+      #   linear-cli -> /opt/linear-cli + /usr/local/bin/linear (needs node/npm/git apt)
+      #   npm-global -> global @opencode/cli + typescript  (needs node/npm apt)
+      #   install-apps -> /usr/local/bin/agy               (needs curl apt)
+      # All apt dependencies are already installed and APT convergence is
+      # complete, so none of them touches dpkg. The one shared input is the
+      # marker-derived proxy env, exported here in the main shell before
+      # launch (the nine-gh segment re-derives it identically in its own
+      # subshell; absent = direct, no auto-detect, same contract as before).
       MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
       if [ -z "$MOUNT_PT" ]; then
-        echo "NIN-276: cannot locate lima-shared virtiofs mount in /etc/fstab" >&2
+        echo "NIN-780: cannot locate lima-shared virtiofs mount in /etc/fstab" >&2
         exit 1
       fi
       MARKER="$MOUNT_PT/.proxy-state"
-      if [ ! -f "$MARKER" ]; then
-        echo "NIN-276: marker missing: $MARKER (converge should have failed first)" >&2
-        exit 1
-      fi
       STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
       case "$STATE" in
         present)
           PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
           if ! printf '%s' "$PROXY_PORT" | grep -qE '^[1-9][0-9]{0,4}$' \
             || [ "$PROXY_PORT" -gt 65535 ]; then
-            echo "NIN-276 ANTI-LEAK: marker=present but port is bad: '$PROXY_PORT'" >&2
+            echo "NIN-780 ANTI-LEAK: marker=present but port is bad: '$PROXY_PORT'" >&2
             exit 1
           fi
           PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
@@ -1685,197 +1764,288 @@ provision:
           export no_proxy="127.0.0.1,localhost,::1"
           export NO_PROXY="127.0.0.1,localhost,::1"
           ;;
-        absent)
-          # direct outbound by design - no proxy env exported
-          ;;
-        *)
-          echo "NIN-276: unexpected marker state: '$STATE' (converge should have failed first)" >&2
-          exit 1
-          ;;
+        absent) ;;
+        *) echo "NIN-780: unexpected marker state: '$STATE' (converge should have failed first)" >&2; exit 1 ;;
       esac
-      # Fail loud, never hang: the clone is public; if it ever needs
-      # credentials, git must error immediately instead of prompting.
       export GIT_TERMINAL_PROMPT=0
-      if [ -d "$NINE_GH_DIR/.git" ]; then
-        ORIGIN="$(git -C "$NINE_GH_DIR" remote get-url origin)"
-        if [ "$ORIGIN" != "$NINE_GH_URL" ]; then
-          echo "NIN-276: $NINE_GH_DIR origin is '$ORIGIN', expected '$NINE_GH_URL' - refusing to touch it" >&2
-          exit 1
-        fi
-        echo "nine-gh already cloned at $NINE_GH_DIR (converging no-op)"
-      else
-        if [ -e "$NINE_GH_DIR" ]; then
-          echo "NIN-276: $NINE_GH_DIR exists but is not a git clone - refusing to touch it" >&2
-          exit 1
-        fi
-        cloned=0
-        for i in 1 2 3; do
-          if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
-            clone "$NINE_GH_URL" "$NINE_GH_DIR"; then
-            cloned=1
-            break
-          fi
-          echo "nine-gh clone attempt $i failed, retrying in 10s..."
-          # path verified absent above, so this only removes the partial
-          # target our own failed clone just created
-          rm -rf "$NINE_GH_DIR"
-          sleep 10
-        done
-        if [ "$cloned" != 1 ]; then
-          echo "NIN-276: git clone of nine-gh failed on the configured path (no direct fallback by design)" >&2
-          exit 1
-        fi
-      fi
-      # Git's ownership guard (safe.directory): the clone is root-owned
-      # (0755 - the guest user CANNOT write it, so the threat the guard
-      # exists for, user-writable repos injecting config/hooks, does not
-      # apply here), yet every account must be able to run git on the
-      # mandated clone (verify-vm checks it as the unprivileged user).
-      # Idempotent: added only when absent.
-      if ! git config --system --get-all safe.directory 2>/dev/null \
-        | grep -qxF "$NINE_GH_DIR"; then
-        git config --system --add safe.directory "$NINE_GH_DIR"
-      fi
-      # Global for every account: /usr/local/bin is on the default PATH
-      # (guest user AND root), no shell-profile edits, no runtime sudo.
-      # Re-copied every boot = converging no-op.
-      install -m 0755 "$NINE_GH_DIR/ngh" /usr/local/bin/ngh
-      # Self-verify - the bare usage path needs NO gh authentication.
-      command -v ngh
-      ngh >/dev/null
 
-      # --- NIN-277: linear-cli clone + global linear (build time, root) ---
-      # TypeScript/Node CLI installed FROM SOURCE exactly per its README
-      # (clone -> npm ci -> npm run build -> symlink the dist entry point).
-      # Same contract as the NIN-276 block above: marker-driven proxy env
-      # (already exported by that block in THIS script run — port comes
-      # ONLY from the marker written by --proxy, NO auto-detect; absent =
-      # direct outbound), GIT_TERMINAL_PROMPT=0 (fail loud, never hang),
-      # clone ONCE with an origin check (re-run = converging no-op, so a
-      # broken upstream commit cannot break an existing VM's boot).
-      # Auth is OUT OF SCOPE for NIN-277 — only the auth-independent
-      # `linear --version` smoke runs here; login happens later with the
-      # user. Integrity: npm ci enforces package-lock.json's sha512
-      # integrity hashes for all 102 dependencies (registry.npmjs.org —
-      # already used by this template, no new outbound host beyond the
-      # issue-mandated github.com clone).
-      LINEAR_CLI_URL="https://github.com/nine-ai-2046-1/linear-cli"
-      LINEAR_CLI_DIR="/opt/linear-cli"
-      export GIT_TERMINAL_PROMPT=0
-      if [ -d "$LINEAR_CLI_DIR/.git" ]; then
-        ORIGIN="$(git -C "$LINEAR_CLI_DIR" remote get-url origin)"
-        if [ "$ORIGIN" != "$LINEAR_CLI_URL" ]; then
-          echo "NIN-277: $LINEAR_CLI_DIR origin is '$ORIGIN', expected '$LINEAR_CLI_URL' - refusing to touch it" >&2
+      install_nine_gh() {
+        if [ "$TOOLCHAIN_PROFILE" = minimal ]; then echo "NIN-780: minimal profile — nine-gh clone/ngh skipped"; return 0; fi
+        # --- NIN-276: nine-gh clone + global ngh (build time, root) ---
+        # gh ships from the SAME signed Ubuntu repos as the rest of the
+        # toolchain (apt_install above - no new outbound host; signature
+        # verification satisfies the NIN-279 integrity-pin policy).
+        # nine-gh is cloned ONCE (git over HTTPS: TLS server auth + git's
+        # own content-hash check of every object) and never re-fetched, so
+        # a re-run is a converging no-op and a broken upstream commit
+        # cannot break an existing VM's boot. Proxy env comes ONLY from
+        # the marker (same contract as converge - NO auto-detect; the port
+        # is written by --proxy on the host).
+        NINE_GH_URL="https://github.com/nine-ai-2046-1/nine-gh"
+        NINE_GH_DIR="/opt/nine-gh"
+        MOUNT_PT="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null || true)"
+        if [ -z "$MOUNT_PT" ]; then
+          echo "NIN-276: cannot locate lima-shared virtiofs mount in /etc/fstab" >&2
           exit 1
         fi
-        echo "linear-cli already cloned at $LINEAR_CLI_DIR (converging no-op)"
-      else
-        if [ -e "$LINEAR_CLI_DIR" ]; then
-          echo "NIN-277: $LINEAR_CLI_DIR exists but is not a git clone - refusing to touch it" >&2
+        MARKER="$MOUNT_PT/.proxy-state"
+        if [ ! -f "$MARKER" ]; then
+          echo "NIN-276: marker missing: $MARKER (converge should have failed first)" >&2
           exit 1
         fi
-        cloned=0
-        for i in 1 2 3; do
-          if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
-            clone "$LINEAR_CLI_URL" "$LINEAR_CLI_DIR"; then
-            cloned=1
-            break
+        STATE="$(head -n1 "$MARKER" | tr -d '[:space:]')"
+        case "$STATE" in
+          present)
+            PROXY_PORT="$(sed -n 's/^port=//p' "$MARKER" | head -n1)"
+            if ! printf '%s' "$PROXY_PORT" | grep -qE '^[1-9][0-9]{0,4}$' \
+              || [ "$PROXY_PORT" -gt 65535 ]; then
+              echo "NIN-276 ANTI-LEAK: marker=present but port is bad: '$PROXY_PORT'" >&2
+              exit 1
+            fi
+            PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
+            export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL"
+            export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+            export no_proxy="127.0.0.1,localhost,::1"
+            export NO_PROXY="127.0.0.1,localhost,::1"
+            ;;
+          absent)
+            # direct outbound by design - no proxy env exported
+            ;;
+          *)
+            echo "NIN-276: unexpected marker state: '$STATE' (converge should have failed first)" >&2
+            exit 1
+            ;;
+        esac
+        # Fail loud, never hang: the clone is public; if it ever needs
+        # credentials, git must error immediately instead of prompting.
+        export GIT_TERMINAL_PROMPT=0
+        if [ -d "$NINE_GH_DIR/.git" ]; then
+          ORIGIN="$(git -C "$NINE_GH_DIR" remote get-url origin)"
+          if [ "$ORIGIN" != "$NINE_GH_URL" ]; then
+            echo "NIN-276: $NINE_GH_DIR origin is '$ORIGIN', expected '$NINE_GH_URL' - refusing to touch it" >&2
+            exit 1
           fi
-          echo "linear-cli clone attempt $i failed, retrying in 10s..."
-          # path verified absent above, so this only removes the partial
-          # target our own failed clone just created
-          rm -rf "$LINEAR_CLI_DIR"
-          sleep 10
-        done
-        if [ "$cloned" != 1 ]; then
-          echo "NIN-277: git clone of linear-cli failed on the configured path (no direct fallback by design)" >&2
-          exit 1
+          echo "nine-gh already cloned at $NINE_GH_DIR (converging no-op)"
+        else
+          if [ -e "$NINE_GH_DIR" ]; then
+            echo "NIN-276: $NINE_GH_DIR exists but is not a git clone - refusing to touch it" >&2
+            exit 1
+          fi
+          cloned=0
+          for i in 1 2 3; do
+            if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
+              clone "$NINE_GH_URL" "$NINE_GH_DIR"; then
+              cloned=1
+              break
+            fi
+            echo "nine-gh clone attempt $i failed, retrying in 10s..."
+            # path verified absent above, so this only removes the partial
+            # target our own failed clone just created
+            rm -rf "$NINE_GH_DIR"
+            sleep 10
+          done
+          if [ "$cloned" != 1 ]; then
+            echo "NIN-276: git clone of nine-gh failed on the configured path (no direct fallback by design)" >&2
+            exit 1
+          fi
         fi
-      fi
-      # Git ownership guard (safe.directory): same reasoning as
-      # /opt/nine-gh — root-owned 0755, guest user cannot write it, yet
-      # verify-vm checks the clone as the unprivileged user. Idempotent.
-      if ! git config --system --get-all safe.directory 2>/dev/null \
-        | grep -qxF "$LINEAR_CLI_DIR"; then
-        git config --system --add safe.directory "$LINEAR_CLI_DIR"
-      fi
-      # Locked dependency install — skipped when node_modules already
-      # exists (re-provision needs NO network for this step). --include=dev
-      # is explicit: the build runs tsc, which is a devDependency.
-      if [ ! -d "$LINEAR_CLI_DIR/node_modules" ]; then
+        # Git's ownership guard (safe.directory): the clone is root-owned
+        # (0755 - the guest user CANNOT write it, so the threat the guard
+        # exists for, user-writable repos injecting config/hooks, does not
+        # apply here), yet every account must be able to run git on the
+        # mandated clone (verify-vm checks it as the unprivileged user).
+        # Idempotent: added only when absent.
+        if ! git config --system --get-all safe.directory 2>/dev/null \
+          | grep -qxF "$NINE_GH_DIR"; then
+          git config --system --add safe.directory "$NINE_GH_DIR"
+        fi
+        # Global for every account: /usr/local/bin is on the default PATH
+        # (guest user AND root), no shell-profile edits, no runtime sudo.
+        # Re-copied every boot = converging no-op.
+        install -m 0755 "$NINE_GH_DIR/ngh" /usr/local/bin/ngh
+        # Self-verify - the bare usage path needs NO gh authentication.
+        command -v ngh
+        ngh >/dev/null
+      }
+
+      install_linear_cli() {
+        if [ "$TOOLCHAIN_PROFILE" = minimal ]; then echo "NIN-780: minimal profile — linear-cli clone/npm ci/build skipped"; return 0; fi
+        # --- NIN-277: linear-cli clone + global linear (build time, root) ---
+        # TypeScript/Node CLI installed FROM SOURCE exactly per its README
+        # (clone -> npm ci -> npm run build -> symlink the dist entry point).
+        # Same contract as the NIN-276 block above: marker-driven proxy env
+        # (already exported by that block in THIS script run — port comes
+        # ONLY from the marker written by --proxy, NO auto-detect; absent =
+        # direct outbound), GIT_TERMINAL_PROMPT=0 (fail loud, never hang),
+        # clone ONCE with an origin check (re-run = converging no-op, so a
+        # broken upstream commit cannot break an existing VM's boot).
+        # Auth is OUT OF SCOPE for NIN-277 — only the auth-independent
+        # `linear --version` smoke runs here; login happens later with the
+        # user. Integrity: npm ci enforces package-lock.json's sha512
+        # integrity hashes for all 102 dependencies (registry.npmjs.org —
+        # already used by this template, no new outbound host beyond the
+        # issue-mandated github.com clone).
+        LINEAR_CLI_URL="https://github.com/nine-ai-2046-1/linear-cli"
+        LINEAR_CLI_DIR="/opt/linear-cli"
+        export GIT_TERMINAL_PROMPT=0
+        if [ -d "$LINEAR_CLI_DIR/.git" ]; then
+          ORIGIN="$(git -C "$LINEAR_CLI_DIR" remote get-url origin)"
+          if [ "$ORIGIN" != "$LINEAR_CLI_URL" ]; then
+            echo "NIN-277: $LINEAR_CLI_DIR origin is '$ORIGIN', expected '$LINEAR_CLI_URL' - refusing to touch it" >&2
+            exit 1
+          fi
+          echo "linear-cli already cloned at $LINEAR_CLI_DIR (converging no-op)"
+        else
+          if [ -e "$LINEAR_CLI_DIR" ]; then
+            echo "NIN-277: $LINEAR_CLI_DIR exists but is not a git clone - refusing to touch it" >&2
+            exit 1
+          fi
+          cloned=0
+          for i in 1 2 3; do
+            if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
+              clone "$LINEAR_CLI_URL" "$LINEAR_CLI_DIR"; then
+              cloned=1
+              break
+            fi
+            echo "linear-cli clone attempt $i failed, retrying in 10s..."
+            # path verified absent above, so this only removes the partial
+            # target our own failed clone just created
+            rm -rf "$LINEAR_CLI_DIR"
+            sleep 10
+          done
+          if [ "$cloned" != 1 ]; then
+            echo "NIN-277: git clone of linear-cli failed on the configured path (no direct fallback by design)" >&2
+            exit 1
+          fi
+        fi
+        # Git ownership guard (safe.directory): same reasoning as
+        # /opt/nine-gh — root-owned 0755, guest user cannot write it, yet
+        # verify-vm checks the clone as the unprivileged user. Idempotent.
+        if ! git config --system --get-all safe.directory 2>/dev/null \
+          | grep -qxF "$LINEAR_CLI_DIR"; then
+          git config --system --add safe.directory "$LINEAR_CLI_DIR"
+        fi
+        # Locked dependency install — skipped when node_modules already
+        # exists (re-provision needs NO network for this step). --include=dev
+        # is explicit: the build runs tsc, which is a devDependency.
+        if [ ! -d "$LINEAR_CLI_DIR/node_modules" ]; then
+          npm_ok=0
+          for i in 1 2 3; do
+            if (cd "$LINEAR_CLI_DIR" && npm ci --no-audit --no-fund --include=dev); then
+              npm_ok=1
+              break
+            fi
+            echo "npm ci attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          if [ "$npm_ok" != 1 ]; then
+            echo "NIN-277: npm ci failed on the configured path (no direct fallback by design)" >&2
+            exit 1
+          fi
+        fi
+        # Build from source (local tsc, no network) and converge the global
+        # entry point. Symlink, NOT copy: dist/bin/linear.js imports its
+        # siblings relatively (../cli/app.js), so a copy in /usr/local/bin
+        # would break — this is also exactly what upstream's
+        # scripts/install-global.sh does (ln -sfn). Re-run = converging
+        # no-op (rebuild + re-link).
+        (cd "$LINEAR_CLI_DIR" && npm run build)
+        ln -sfn "$LINEAR_CLI_DIR/dist/bin/linear.js" /usr/local/bin/linear
+        # Self-verify - the version path needs NO Linear authentication
+        # (NIN-277: auth deferred to the auth issue).
+        command -v linear
+        linear --version
+      }
+
+      install_npm_global() {
+        # NIN-268: global npm software is provisioned by root, not by a user
+        # stage that relies on runtime sudo. Proxy variables were exported from
+        # the marker by the NIN-276 block above; absent mode is direct.
+        # NIN-530: `create-vm --skip opencode` leaves a per-VM presence marker on
+        # the read-only lima-shared mount. Presence (never absence-detection) is
+        # the only signal, same contract as the NIN-273 proxy marker.
+        VM_HOSTNAME="$(hostname)"
+        case "$VM_HOSTNAME" in lima-*) VM_HOSTNAME="${VM_HOSTNAME#lima-}" ;; esac
+        OPENCODE_SKIP_FILE="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null)/.instances/${VM_HOSTNAME}.skip-opencode"
+        SKIP_OPENCODE=0
+        if [ -f "$OPENCODE_SKIP_FILE" ]; then SKIP_OPENCODE=1; fi
+        NPM_PACKAGES="@opencode/cli typescript"
+        if [ "$SKIP_OPENCODE" -eq 1 ]; then NPM_PACKAGES="typescript"; fi
         npm_ok=0
         for i in 1 2 3; do
-          if (cd "$LINEAR_CLI_DIR" && npm ci --no-audit --no-fund --include=dev); then
+          if npm install -g $NPM_PACKAGES --fetch-retries=5; then
             npm_ok=1
             break
           fi
-          echo "npm ci attempt $i failed, retrying in 10s..."
+          echo "npm attempt $i failed, retrying in 10s..."
           sleep 10
         done
-        if [ "$npm_ok" != 1 ]; then
-          echo "NIN-277: npm ci failed on the configured path (no direct fallback by design)" >&2
+        [ "$npm_ok" -eq 1 ] || {
+          echo "NIN-275: latest $NPM_PACKAGES install/update failed after retries" >&2
+          exit 1
+        }
+        if [ "$SKIP_OPENCODE" -eq 1 ]; then
+          echo "NIN-530: --skip opencode — OpenCode CLI not installed and its managed service stays disabled"
+          tsc --version
+        else
+        OPENCODE_VERSION="$(opencode --version)"
+        OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
+        OPENCODE_NORMALIZED="$(printf '%s\n' "$OPENCODE_VERSION" | awk '{print $NF}' | sed 's/^v//')"
+        if [ -z "$OPENCODE_VERSION" ] || [ -z "$OPENCODE_LATEST" ] \
+          || [ "$OPENCODE_NORMALIZED" != "$OPENCODE_LATEST" ]; then
+          echo "NIN-275: OpenCode latest-version verification failed (installed=${OPENCODE_NORMALIZED:-missing}, npm-latest=${OPENCODE_LATEST:-missing})" >&2
           exit 1
         fi
-      fi
-      # Build from source (local tsc, no network) and converge the global
-      # entry point. Symlink, NOT copy: dist/bin/linear.js imports its
-      # siblings relatively (../cli/app.js), so a copy in /usr/local/bin
-      # would break — this is also exactly what upstream's
-      # scripts/install-global.sh does (ln -sfn). Re-run = converging
-      # no-op (rebuild + re-link).
-      (cd "$LINEAR_CLI_DIR" && npm run build)
-      ln -sfn "$LINEAR_CLI_DIR/dist/bin/linear.js" /usr/local/bin/linear
-      # Self-verify - the version path needs NO Linear authentication
-      # (NIN-277: auth deferred to the auth issue).
-      command -v linear
-      linear --version
-
-      # NIN-268: global npm software is provisioned by root, not by a user
-      # stage that relies on runtime sudo. Proxy variables were exported from
-      # the marker by the NIN-276 block above; absent mode is direct.
-      # NIN-530: `create-vm --skip opencode` leaves a per-VM presence marker on
-      # the read-only lima-shared mount. Presence (never absence-detection) is
-      # the only signal, same contract as the NIN-273 proxy marker.
-      VM_HOSTNAME="$(hostname)"
-      case "$VM_HOSTNAME" in lima-*) VM_HOSTNAME="${VM_HOSTNAME#lima-}" ;; esac
-      OPENCODE_SKIP_FILE="$(awk '$3 == "virtiofs" && $2 ~ /lima-shared/ { print $2; exit }' /etc/fstab 2>/dev/null)/.instances/${VM_HOSTNAME}.skip-opencode"
-      SKIP_OPENCODE=0
-      if [ -f "$OPENCODE_SKIP_FILE" ]; then SKIP_OPENCODE=1; fi
-      NPM_PACKAGES="@opencode/cli typescript"
-      if [ "$SKIP_OPENCODE" -eq 1 ]; then NPM_PACKAGES="typescript"; fi
-      npm_ok=0
-      for i in 1 2 3; do
-        if npm install -g $NPM_PACKAGES --fetch-retries=5; then
-          npm_ok=1
-          break
-        fi
-        echo "npm attempt $i failed, retrying in 10s..."
-        sleep 10
-      done
-      [ "$npm_ok" -eq 1 ] || {
-        echo "NIN-275: latest $NPM_PACKAGES install/update failed after retries" >&2
-        exit 1
-      }
-      if [ "$SKIP_OPENCODE" -eq 1 ]; then
-        echo "NIN-530: --skip opencode — OpenCode CLI not installed and its managed service stays disabled"
+        printf 'OpenCode installed at latest: %s\n' "$OPENCODE_VERSION"
         tsc --version
-      else
-      OPENCODE_VERSION="$(opencode --version)"
-      OPENCODE_LATEST="$(npm view @opencode/cli version --fetch-retries=5)"
-      OPENCODE_NORMALIZED="$(printf '%s\n' "$OPENCODE_VERSION" | awk '{print $NF}' | sed 's/^v//')"
-      if [ -z "$OPENCODE_VERSION" ] || [ -z "$OPENCODE_LATEST" ] \
-        || [ "$OPENCODE_NORMALIZED" != "$OPENCODE_LATEST" ]; then
-        echo "NIN-275: OpenCode latest-version verification failed (installed=${OPENCODE_NORMALIZED:-missing}, npm-latest=${OPENCODE_LATEST:-missing})" >&2
+        fi
+      }
+
+      install_apps_layer() {
+        if [ "$TOOLCHAIN_PROFILE" = minimal ]; then echo "NIN-780: minimal profile — default app layer (agy) skipped"; return 0; fi
+        # NIN-375: default app layer (e.g. Antigravity CLI). Runs before evidence
+        # so apps.txt/manifest capture the installed versions.
+        /usr/local/sbin/nine-lima-install-apps
+      }
+
+      PARALLEL_LOG_DIR="$(mktemp -d /tmp/nine-lima-parallel.XXXXXX)"
+      PARALLEL_T0="$(date +%s)"
+      install_nine_gh > "$PARALLEL_LOG_DIR/nine_gh.log" 2>&1 &
+      PID_NINE_GH=$!
+      install_linear_cli > "$PARALLEL_LOG_DIR/linear_cli.log" 2>&1 &
+      PID_LINEAR_CLI=$!
+      install_npm_global > "$PARALLEL_LOG_DIR/npm_global.log" 2>&1 &
+      PID_NPM_GLOBAL=$!
+      install_apps_layer > "$PARALLEL_LOG_DIR/install_apps.log" 2>&1 &
+      PID_INSTALL_APPS=$!
+      PARALLEL_FAILED=0
+      for seg in nine_gh linear_cli npm_global install_apps; do
+        case "$seg" in
+          nine_gh) seg_pid="$PID_NINE_GH" ;;
+          linear_cli) seg_pid="$PID_LINEAR_CLI" ;;
+          npm_global) seg_pid="$PID_NPM_GLOBAL" ;;
+          install_apps) seg_pid="$PID_INSTALL_APPS" ;;
+        esac
+        seg_rc=0
+        wait "$seg_pid" || seg_rc=$?
+        echo "----- parallel segment: $seg (exit $seg_rc) -----"
+        cat "$PARALLEL_LOG_DIR/$seg.log"
+        if [ "$seg" != npm_global ] && [ "$TOOLCHAIN_PROFILE" = minimal ] && [ "$seg_rc" -eq 0 ]; then
+          guest_timing "$seg" "$PARALLEL_T0" skipped
+        elif [ "$seg_rc" -eq 0 ]; then
+          guest_timing "$seg" "$PARALLEL_T0" ok
+        else
+          guest_timing "$seg" "$PARALLEL_T0" failed
+          PARALLEL_FAILED=1
+        fi
+      done
+      rm -rf "$PARALLEL_LOG_DIR"
+      if [ "$PARALLEL_FAILED" -ne 0 ]; then
+        echo "NIN-780: a parallel toolchain segment failed (see segment logs above)" >&2
         exit 1
       fi
-      printf 'OpenCode installed at latest: %s\n' "$OPENCODE_VERSION"
-      tsc --version
-      fi
-
-      # NIN-375: default app layer (e.g. Antigravity CLI). Runs before evidence
-      # so apps.txt/manifest capture the installed versions.
-      /usr/local/sbin/nine-lima-install-apps
-      fi  # end full-only clone/npm/apps converge
+      SEG_T0="$(date +%s)"
+      fi  # end full-only parallel toolchain converge (NIN-781 + NIN-780)
 
       if [ -f /var/run/reboot-required ]; then
         echo "NIN-269 note: reboot required after build-time full-upgrade; no automatic reboot (D-004/D-010)" >&2
@@ -1913,3 +2083,4 @@ provision:
         || [ -e /var/lib/nine-lima/runtime-finalization-requested ]; then
         /usr/local/sbin/nine-lima-runtime-finalizer
       fi
+      guest_timing evidence "$SEG_T0" ok
